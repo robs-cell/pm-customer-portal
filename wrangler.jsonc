@@ -1,0 +1,13 @@
+{
+  // Paint Masters Customer Portal. Cloudflare builds and publishes this on every push to main.
+  "name": "pm-customer-portal",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-10-01",
+  // keep secrets/variables added in the Cloudflare dashboard (ADMIN_PASS, AGENTMAIL_KEY, STAFF_KEY)
+  "keep_vars": true,
+  "assets": { "directory": "./public", "binding": "ASSETS" },
+  // shares the employee app's database (tables start with cp_) so the employee side can see portal orders
+  "d1_databases": [
+    { "binding": "DB", "database_name": "pm-cabinet-tracker-db", "database_id": "e2995ab9-a703-4a90-b512-e6aa96a41ba4" }
+  ]
+}

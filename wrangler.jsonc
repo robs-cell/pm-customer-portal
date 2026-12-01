@@ -5,6 +5,11 @@
   "compatibility_date": "2026-10-01",
   // keep secrets/variables added in the Cloudflare dashboard (ADMIN_PASS, AGENTMAIL_KEY, STAFF_KEY)
   "keep_vars": true,
+  // customer address (Cloudflare domain refinishmadeeasy.com, bought Dec 1, 2026)
+  "routes": [ { "pattern": "portal.refinishmadeeasy.com", "custom_domain": true } ],
+  // the old robs-949.workers.dev address and preview links are turned off
+  "workers_dev": false,
+  "preview_urls": false,
   "assets": { "directory": "./public", "binding": "ASSETS" },
   // shares the employee app's database (tables start with cp_) so the employee side can see portal orders
   "d1_databases": [

@@ -2,6 +2,24 @@
 // (hardener picker, timers, jobs by RO) and Classes (training links). The browser side is public/portal-more.js.
 // No prices anywhere. Cabinet data is read from the employee app's tables (docs: cabinets, binstate, orders); nothing is written there.
 
+import CATALOG_FALLBACK from './catalog-fallback.js';
+
+// One product list (Dec 8, 2026): Painter's Ally uses the employee app's Paint Tech list, read from the app's page through the
+// private APP service binding (the blocks between TK-CATALOG-START and TK-CATALOG-END). If that fails, the bundled copy is used.
+let CAT = { at: 0, js: '' };
+export function extractCatalog(html) {
+  const blocks = [...String(html || '').matchAll(/\/\*TK-CATALOG-START\*\/([\s\S]*?)\/\*TK-CATALOG-END\*\//g)].map((m) => m[1]);
+  const js = blocks.join('\n').replace(/\/\*[\s\S]*?\*\//g, '');
+  return /const TKD=\{/.test(js) && /function tkPick\(/.test(js) && /const tkLines=/.test(js) && !/<\/script/i.test(js) ? js : '';
+}
+export async function catalogJs(env) {
+  if (CAT.js && Date.now() - CAT.at < 10 * 60e3) return CAT.js;
+  let js = '';
+  try { if (env.APP) { const r = await env.APP.fetch('https://team.refinishmadeeasy.com/'); if (r.ok) js = extractCatalog(await r.text()); } } catch (e) {}
+  if (js) { CAT = { at: Date.now(), js }; return js; }
+  return CAT.js || CATALOG_FALLBACK;
+}
+
 export const MORE_DDL = [
   `CREATE TABLE IF NOT EXISTS cp_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id TEXT, ro TEXT, vehicle TEXT, color TEXT, painter TEXT, hours REAL, note TEXT, status TEXT, created TEXT, created_by TEXT, done_at TEXT, log TEXT, run_since TEXT, run_by TEXT)`,
 ];

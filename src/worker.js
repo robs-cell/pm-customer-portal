@@ -4,7 +4,7 @@
 import { woXlsx } from './xlsx.js';
 import { orderPdf } from './pdf.js';
 import { ATHENS_ITEMS } from './athens.js';
-import { MORE_DDL, MORE_ALTERS, moreApi, hasCabinets, cabShopNames, classLinks, saveClassLinks, linksToLines } from './more.js';
+import { MORE_DDL, MORE_ALTERS, catalogJs, moreApi, hasCabinets, cabShopNames, classLinks, saveClassLinks, linksToLines } from './more.js';
 
 const AM = 'https://api.agentmail.to/v0', FROM_INBOX = 'pmrequests@agentmail.to';
 const STATUSES = ['Sent', 'Received', 'Packed', 'On the van', 'Delivered', 'Canceled'];
@@ -586,7 +586,7 @@ function appPage(u) {
     (stock ? '<button data-t="stock">Stock room</button><button data-t="count">Count</button><button data-t="order">Order</button><button data-t="hist">History</button>' : '') + '<button data-t="deliv">Deliveries</button>' +
     (u.has_cabs ? '<button data-t="cab">Cabinets</button>' : '') + '<button data-t="pa">Painter&#39;s Ally</button><button data-t="cls">Classes</button>';
   return HEAD('Customer Portal - ' + u.shop_name) + HEADER(esc(u.shop_name) + (u.dept ? ' &middot; ' + esc(u.dept) : '') + ' &middot; Serviced by Paint Masters ' + esc(u.store || ''), '<span class="sub">' + esc(u.login) + (u.is_manager ? ' (manager)' : '') + '</span><a href="/logout">Sign out</a>', u.logo || '') +
-    '<nav class="tabs">' + tabs + '</nav><main id="m">Loading...</main><script src="/portal-more.js?v=20261208"></script><script>var FIRST_TAB=' + JSON.stringify(ro ? 'ro' : stock ? 'stock' : 'deliv') + ';' + APP_JS + '</script></body></html>';
+    '<nav class="tabs">' + tabs + '</nav><main id="m">Loading...</main><script src="/pa-catalog.js"></script><script src="/portal-more.js?v=20261208b"></script><script>var FIRST_TAB=' + JSON.stringify(ro ? 'ro' : stock ? 'stock' : 'deliv') + ';' + APP_JS + '</script></body></html>';
 }
 
 const APP_JS = String.raw`
@@ -777,6 +777,7 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url), p = url.pathname;
     if (p.startsWith('/brand/')) return env.ASSETS ? env.ASSETS.fetch(req) : new Response('', { status: 404 });
+    if (p === '/pa-catalog.js') return new Response(await catalogJs(env), { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'private, max-age=300' } });
     await ensure(env);
     const secure = url.protocol === 'https:' ? '; Secure' : '';
 

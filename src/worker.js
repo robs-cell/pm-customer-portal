@@ -30,6 +30,9 @@ const ALTERS = [
   'ALTER TABLE cp_shops ADD COLUMN stock_enabled INTEGER DEFAULT 1',
   'ALTER TABLE cp_shops ADD COLUMN logo TEXT',
   'ALTER TABLE cp_users ADD COLUMN is_manager INTEGER DEFAULT 0',
+  // Deliveries tab (Dec 8, 2026): Comcept accounts to match on the Delivery Board, and the board WO a portal order became
+  'ALTER TABLE cp_shops ADD COLUMN accounts TEXT',
+  'ALTER TABLE cp_orders ADD COLUMN board_order TEXT',
 ];
 let READY = false;
 async function ensure(env) {
@@ -88,7 +91,7 @@ async function userFrom(req, env) {
   const [uid, exp, sig] = c.split('.');
   if (!uid || !exp || !sig || Date.now() > +exp) return null;
   if (!sameStr(sig, await hmac(await secret(env), 'u.' + uid + '.' + exp))) return null;
-  const u = await env.DB.prepare('SELECT u.id, u.shop_id, u.login, u.name, u.can_order, u.is_manager, s.name shop_name, s.dept, s.store, s.store_email, s.bill_to, s.ship_to, s.active shop_active, s.ro_enabled, s.show_prices, s.stock_enabled, s.logo FROM cp_users u JOIN cp_shops s ON s.id = u.shop_id WHERE u.id = ? AND u.active = 1').bind(uid).first();
+  const u = await env.DB.prepare('SELECT u.id, u.shop_id, u.login, u.name, u.can_order, u.is_manager, s.name shop_name, s.dept, s.store, s.store_email, s.bill_to, s.ship_to, s.accounts, s.active shop_active, s.ro_enabled, s.show_prices, s.stock_enabled, s.logo FROM cp_users u JOIN cp_shops s ON s.id = u.shop_id WHERE u.id = ? AND u.active = 1').bind(uid).first();
   return u && u.shop_active ? u : null;
 }
 async function isAdmin(req, env) {
@@ -144,9 +147,85 @@ async function emailOrder(env, o, shop) {
   return '';
 }
 
+
+// ---------- deliveries (Dec 8, 2026) ----------
+// Every order for the shop's Comcept account(s), from three places: the Delivery Board (through the BOARD service
+// binding), cabinet orders placed in the employee app (shared database, docs col 'orders'), and the shop's own portal
+// orders. Customer-facing statuses only; no prices, no driver names. Finished deliveries stay for 30 days.
+const DAYS = 30;
+const acctBase = (a) => String(a || '').trim().replace(/-[A-Z0-9]{1,3}$/i, '').replace(/[^0-9a-z]/gi, '');
+function shopAccounts(s) {
+  const list = String(s.accounts || '').split(/[,\s;]+/).concat([s.bill_to, s.ship_to]).map((x) => String(x || '').trim()).filter(Boolean);
+  return [...new Set(list)].filter((a) => acctBase(a).length >= 3);
+}
+const PORTAL_STATUS = { 'Ordered': 'Received', 'Being pulled': 'Received', 'Packed': 'Packed', 'On the van': 'On the van', 'Arriving soon': 'On the van', 'On the way': 'On the van', 'Delivered': 'Delivered' };
+const FROM_PORTAL = { Sent: 'Ordered', Received: 'Ordered', Packed: 'Packed', 'On the van': 'On the van', Delivered: 'Delivered', Canceled: 'Canceled' };
+
+async function deliveriesFor(env, shop, shopId) {
+  const accts = shopAccounts(shop), bases = accts.map(acctBase);
+  const from = Date.now() - DAYS * 864e5;
+  let board = [], boardNote = '';
+  if (!accts.length) boardNote = 'noacct';
+  else if (!env.BOARD) boardNote = 'nolink';
+  else { try { const r = await env.BOARD.deliveries(accts, DAYS); board = (r && r.orders) || []; } catch (e) { boardNote = 'down'; } }
+  const byOrder = Object.fromEntries(board.map((b) => [b.order, b]));
+  const byInvoice = {}; for (const b of board) if (b.invoice) byInvoice[b.invoice] = b;
+  const used = new Set();
+  const out = [];
+  // portal orders
+  const pos = (await env.DB.prepare("SELECT id, at, by_name, po, lines, status, status_at, board_order FROM cp_orders WHERE shop_id = ? AND at >= ? ORDER BY id").bind(shopId, new Date(from).toISOString()).all()).results || [];
+  for (const o of pos) if (o.board_order && byOrder[o.board_order]) used.add(o.board_order);
+  for (const o of pos) {
+    const lines = JSON.parse(o.lines || '[]');
+    let b = o.board_order ? byOrder[o.board_order] : null;
+    if (!b && !o.board_order && o.status !== 'Canceled' && bases.length) {
+      // first board order for the shop's main account, written after this portal order, within 3 days, same number of lines
+      const t0 = new Date(o.at).getTime() - 10 * 60e3, t1 = new Date(o.at).getTime() + 3 * 864e5;
+      b = board.filter((x) => !used.has(x.order) && acctBase(x.account) === bases[0] && x.lines === lines.length && x.ordered_at && new Date(x.ordered_at).getTime() >= t0 && new Date(x.ordered_at).getTime() <= t1)
+        .sort((x, y) => String(x.ordered_at).localeCompare(String(y.ordered_at)))[0] || null;
+      if (b) await env.DB.prepare('UPDATE cp_orders SET board_order = ? WHERE id = ?').bind(b.order, o.id).run();
+    }
+    if (b) {
+      used.add(b.order);
+      const want = PORTAL_STATUS[b.status];
+      if (want && o.status !== 'Canceled' && o.status !== want) { await env.DB.prepare('UPDATE cp_orders SET status = ?, status_at = ? WHERE id = ?').bind(want, now(), o.id).run(); await activity(env, shopId, 'Delivery Board', 'status', 'Order WEB-' + o.id + ': ' + want); }
+      out.push({ ...b, src: 'portal', title: 'Your order WEB-' + o.id, sub: 'Sent by ' + (o.by_name || '') + (o.po ? ' · PO ' + o.po : ''), ordered_at: o.at });
+    } else {
+      out.push({ src: 'portal', title: 'Your order WEB-' + o.id, sub: 'Sent by ' + (o.by_name || '') + (o.po ? ' · PO ' + o.po : ''), order: '', invoice: '', status: FROM_PORTAL[o.status] || 'Ordered', ordered_at: o.at, delivered_at: o.status === 'Delivered' ? o.status_at : '', photos: [], received_by: '' });
+    }
+  }
+  // cabinet orders placed in the employee app
+  try {
+    const rows = (await env.DB.prepare("SELECT data FROM docs WHERE col = 'orders' AND del = 0").all()).results || [];
+    for (const r of rows) {
+      let o; try { o = JSON.parse(r.data); } catch (e) { continue; }
+      if (!o || !o.account || !bases.includes(acctBase(o.account)) || !(o.sentAt >= from) || !/^(sent|partial|shipped)$/.test(o.status || '')) continue;
+      const hits = (o.invoices || []).map((i) => byInvoice[String(i)]).filter((b) => b && !used.has(b.order));
+      const n = (o.lines || []).length;
+      if (hits.length) { for (const b of hits) { used.add(b.order); out.push({ ...b, src: 'cabinet', title: 'Cabinet order', sub: n + ' item' + (n === 1 ? '' : 's') + ' · placed by Paint Masters' }); } }
+      else out.push({ src: 'cabinet', title: 'Cabinet order', sub: n + ' item' + (n === 1 ? '' : 's') + ' · placed by Paint Masters', order: '', invoice: (o.invoices || [])[0] || '', status: o.status === 'sent' ? 'Ordered' : 'Being pulled', ordered_at: new Date(o.sentAt).toISOString(), delivered_at: '', photos: [], received_by: '' });
+    }
+  } catch (e) { /* employee app tables not there (local test) */ }
+  // everything else on the Delivery Board for this account
+  for (const b of board) if (!used.has(b.order)) out.push({ ...b, src: 'board', title: 'Order ' + b.order, sub: '' });
+  const multi = new Set(board.map((b) => b.customer)).size > 1;
+  for (const x of out) { if (x.customer && multi) x.sub = (x.sub ? x.sub + ' · ' : '') + x.customer; delete x.account; delete x.lines; }
+  out.sort((a, b) => String(b.delivered_at || b.ordered_at).localeCompare(String(a.delivered_at || a.ordered_at)));
+  return { ok: true, days: DAYS, note: boardNote, orders: out.filter((x) => x.status !== 'Canceled') };
+}
+
 // ---------- customer API ----------
 async function customerApi(req, env, u, url) {
   const p = url.pathname;
+  if (p === '/api/deliveries') return J(await deliveriesFor(env, u, u.shop_id));
+  const ph = p.match(/^\/api\/delivery-photo\/(\d+)$/);
+  if (ph) {
+    if (!env.BOARD) return new Response('Not found', { status: 404 });
+    let data = null; try { data = await env.BOARD.photo(+ph[1], shopAccounts(u)); } catch (e) {}
+    const m = /^data:(image\/\w+);base64,(.*)$/.exec(data || '');
+    if (!m) return new Response('Not found', { status: 404 });
+    return new Response(Uint8Array.from(atob(m[2]), (c) => c.charCodeAt(0)), { headers: { 'content-type': m[1], 'cache-control': 'private, max-age=86400' } });
+  }
   if (p === '/api/me') {
     const items = await shopItems(env, u.shop_id);
     const orders = (await env.DB.prepare('SELECT id, at, by_name, po, note, lines, status, status_at FROM cp_orders WHERE shop_id = ? ORDER BY id DESC LIMIT 30').bind(u.shop_id).all()).results.map((o) => ({ ...o, lines: JSON.parse(o.lines || '[]') }));
@@ -332,10 +411,10 @@ async function adminApi(req, env, url) {
     const name = String(body.name || '').trim(); if (!name) return J({ error: 'Shop name is required' }, 400);
     const dept = String(body.dept || '').trim(), store = String(body.store || '').trim();
     const email = String(body.store_email || STORE_EMAIL[store] || '').trim();
-    const f = [name, dept, store, email, String(body.bill_to || '').trim(), String(body.ship_to || '').trim(), body.active === false ? 0 : 1, body.ro_enabled ? 1 : 0, body.show_prices ? 1 : 0, body.stock_enabled === false ? 0 : 1, String(body.logo || '').trim().slice(0, 200)];
-    if (body.id) { await env.DB.prepare('UPDATE cp_shops SET name=?, dept=?, store=?, store_email=?, bill_to=?, ship_to=?, active=?, ro_enabled=?, show_prices=?, stock_enabled=?, logo=? WHERE id=?').bind(...f, body.id).run(); return J({ ok: true, id: body.id }); }
+    const f = [name, dept, store, email, String(body.bill_to || '').trim(), String(body.ship_to || '').trim(), body.active === false ? 0 : 1, body.ro_enabled ? 1 : 0, body.show_prices ? 1 : 0, body.stock_enabled === false ? 0 : 1, String(body.logo || '').trim().slice(0, 200), String(body.accounts || '').trim().slice(0, 300)];
+    if (body.id) { await env.DB.prepare('UPDATE cp_shops SET name=?, dept=?, store=?, store_email=?, bill_to=?, ship_to=?, active=?, ro_enabled=?, show_prices=?, stock_enabled=?, logo=?, accounts=? WHERE id=?').bind(...f, body.id).run(); return J({ ok: true, id: body.id }); }
     let id = slugify(name + ' ' + dept); if (await env.DB.prepare('SELECT 1 FROM cp_shops WHERE id = ?').bind(id).first()) id += '-' + randHex(2);
-    await env.DB.prepare('INSERT INTO cp_shops (name, dept, store, store_email, bill_to, ship_to, active, ro_enabled, show_prices, stock_enabled, logo, id, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(...f, id, now()).run();
+    await env.DB.prepare('INSERT INTO cp_shops (name, dept, store, store_email, bill_to, ship_to, active, ro_enabled, show_prices, stock_enabled, logo, accounts, id, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(...f, id, now()).run();
     await activity(env, id, 'Paint Masters', 'setup', 'Shop added to the portal');
     return J({ ok: true, id });
   }
@@ -405,6 +484,11 @@ async function adminApi(req, env, url) {
     await activity(env, body.shop_id, 'Paint Masters', 'setup', 'Tech added: ' + name);
     return J({ ok: true });
   }
+  if (p === '/admin/api/order-link' && req.method === 'POST') {
+    const wo = String(body.board_order || '').trim().replace(/[^0-9A-Za-z-]/g, '').slice(0, 20);
+    await env.DB.prepare('UPDATE cp_orders SET board_order = ? WHERE id = ?').bind(wo || null, body.id).run();
+    return J({ ok: true });
+  }
   if (p === '/admin/api/order-status' && req.method === 'POST') {
     if (!STATUSES.includes(body.status)) return J({ error: 'Unknown status' }, 400);
     const o = await env.DB.prepare('SELECT shop_id FROM cp_orders WHERE id = ?').bind(body.id).first(); if (!o) return J({ error: 'Order not found' }, 404);
@@ -447,6 +531,10 @@ input.q{width:96px;text-align:right;font-weight:900;font-size:20px}
 .status{font-weight:900}.status.Sent{color:var(--blue)}.status.Delivered{color:var(--green)}.status.Canceled{color:var(--red)}
 .grid2{display:grid;grid-template-columns:300px minmax(0,1fr);gap:16px}@media(max-width:900px){.grid2{grid-template-columns:1fr}}
 .shopbtn{display:block;width:100%;text-align:left;background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:8px;cursor:pointer;font:inherit}.shopbtn.on{border:2px solid var(--blue);background:#E6EEF9}.shopbtn b{display:block}
+.dv.soon{border:2px solid var(--green);background:#F3FBF5}.dvst{font-weight:900;font-size:16px;padding:6px 14px;border-radius:99px;background:#E6EEF9;color:#14509A}.dv.soon .dvst{background:var(--green);color:#fff}
+.steps{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:14px}.st{display:flex;flex-direction:column;align-items:center;gap:4px;text-align:center;font-size:13px;color:var(--mut);position:relative}.st i{font-style:normal;width:30px;height:30px;border-radius:99px;background:#E6ECF4;display:flex;align-items:center;justify-content:center;font-weight:900;color:var(--mut)}.st.dn i{background:var(--blue);color:#fff}.st.cu i{background:var(--ink);color:#fff}.st.cu span{color:var(--ink);font-weight:900}.dv.soon .st.cu i{background:var(--green)}
+.dvrow{display:flex;gap:14px;align-items:center;padding:12px 18px;border-top:1px solid #E6ECF4}.dvrow:first-child{border-top:0}.thumbs{display:flex;gap:6px}.thumbs img{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px solid var(--line)}
+@media(max-width:600px){.st span{font-size:11px}.dvrow{flex-wrap:wrap}}
 .feed div{padding:8px 0;border-top:1px solid #E6ECF4;font-size:14px}.feed div:first-child{border-top:0}
 header .cologo{background:#fff;border-radius:10px;padding:6px 12px;display:flex;align-items:center}header .cologo img{height:34px;display:block}
 tr.used td{background:#EAF3FF}tr.used td.code{color:#14509A}
@@ -488,7 +576,7 @@ function loginPage(err) {
 function appPage(u) {
   const stock = u.stock_enabled !== 0, ro = !!u.ro_enabled;
   const tabs = (ro ? '<button data-t="ro">RO materials</button><button data-t="rohist">RO history</button>' + (u.is_manager ? '<button data-t="setup">Techs &amp; items</button>' : '') : '') +
-    (stock ? '<button data-t="stock">Stock room</button><button data-t="count">Count</button><button data-t="order">Order</button><button data-t="hist">History</button>' : '');
+    (stock ? '<button data-t="stock">Stock room</button><button data-t="count">Count</button><button data-t="order">Order</button><button data-t="hist">History</button>' : '') + '<button data-t="deliv">Deliveries</button>';
   return HEAD('Customer Portal - ' + u.shop_name) + HEADER(esc(u.shop_name) + (u.dept ? ' &middot; ' + esc(u.dept) : '') + ' &middot; Serviced by Paint Masters ' + esc(u.store || ''), '<span class="sub">' + esc(u.login) + (u.is_manager ? ' (manager)' : '') + '</span><a href="/logout">Sign out</a>', u.logo || '') +
     '<nav class="tabs">' + tabs + '</nav><main id="m">Loading...</main><script>var FIRST_TAB=' + JSON.stringify(ro ? 'ro' : 'stock') + ';' + APP_JS + '</script></body></html>';
 }
@@ -504,7 +592,7 @@ function need(i){if(i.onhand==null||i.min==null||i.onhand>=i.min)return 0;var to
 function load(){return fetch('/api/me',{cache:'no-store'}).then(function(r){if(r.status===401){location.href='/';return null;}return r.json();}).then(function(j){if(j){D=j;draw();}});}
 function post(url,body){return fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}).then(function(r){return r.json();});}
 function byBin(list,fn){var h='',last=null;list.forEach(function(i){var b=i.bin||'No bin';if(b!==last){h+='<tr class="bin"><td colspan="9">'+e(b)+'</td></tr>';last=b;}h+=fn(i);});return h;}
-function draw(){if(!D)return;document.querySelectorAll('nav.tabs button').forEach(function(b){b.className=b.getAttribute('data-t')===TAB?'on':'';});var m=document.getElementById('m');m.innerHTML=({stock:vStock,count:vCount,order:vOrder,hist:vHist,ro:vRO,rohist:vROHist,setup:vSetup})[TAB]();if(TAB==='order')drawPick();if(TAB==='ro')drawROrows();}
+function draw(){if(!D)return;document.querySelectorAll('nav.tabs button').forEach(function(b){b.className=b.getAttribute('data-t')===TAB?'on':'';});var m=document.getElementById('m');m.innerHTML=({stock:vStock,count:vCount,order:vOrder,hist:vHist,ro:vRO,rohist:vROHist,setup:vSetup,deliv:vDeliv})[TAB]();if(TAB==='order')drawPick();if(TAB==='ro')drawROrows();}
 function vStock(){var it=D.items,low=it.filter(function(i){return need(i)>0;}).length,unc=it.filter(function(i){return i.onhand==null;}).length,last=it.reduce(function(a,i){return i.counted_at&&i.counted_at>a?i.counted_at:a;},'');
   var h='<div class="kpis"><div class="kpi"><span class="lbl">Items</span><b>'+it.length+'</b></div><div class="kpi low"><span class="lbl">Below min</span><b>'+low+'</b></div><div class="kpi"><span class="lbl">Not counted yet</span><b>'+unc+'</b></div><div class="kpi"><span class="lbl">Last count</span><b style="font-size:20px;padding-top:8px">'+(last?when(last):'Never')+'</b></div></div>';
   if(!it.length)return h+'<div class="card">Your stock room list is being set up by Paint Masters.</div>';
@@ -601,7 +689,30 @@ function vSetup(){var P=D.shop.prices,h=(MSG||'');MSG='';
 function techSave(id,f){var b={};for(var k in f)b[k]=f[k];if(id)b.id=id;post('/api/tech',b).then(function(j){if(j.error){MSG='<div class="msg err">'+e(j.error)+'</div>';draw();return;}if(!id||f.active!=null)return load();var t=(D.techs||[]).filter(function(x){return x.id===id;})[0];if(t&&f.name!=null)t.name=f.name;});}
 function itemSave(code,f,redraw){var b={code:code};for(var k in f)b[k]=f[k];post('/api/roitem',b).then(function(j){if(j.error){MSG='<div class="msg err">'+e(j.error)+'</div>';return load();}if(redraw)return load();var i=roIdx()[code];if(i){for(var k in f)i[k]=k==='price'?qn(f[k])||null:f[k];}});}
 function itemAdd(){var g=function(x){var el=document.getElementById(x);return el?el.value.trim():'';};post('/api/roitem',{brand:g('ib'),part:g('ip'),descr:g('id'),price:g('ipr')}).then(function(j){MSG=j.error?'<div class="msg err">'+e(j.error)+'</div>':'<div class="msg ok">Added '+e(j.code)+'.</div>';load();});}
-document.querySelectorAll('nav.tabs button').forEach(function(b){b.onclick=function(){TAB=b.getAttribute('data-t');MSG='';if(TAB==='rohist')RH.data=null;draw();};});
+var DV={data:null,at:0,busy:false};
+var STEPS=['Ordered','Being pulled','Packed','On the van','Delivered'];
+function dvLoad(){if(DV.busy)return;DV.busy=true;fetch('/api/deliveries',{cache:'no-store'}).then(function(r){if(r.status===401){location.href='/';return null;}return r.json();}).then(function(j){DV.busy=false;if(j){DV.data=j;DV.at=Date.now();if(TAB==='deliv')draw();}}).catch(function(){DV.busy=false;});}
+setInterval(function(){if(TAB==='deliv'&&!document.hidden)dvLoad();},60000);
+function dvStep(st){var i=st==='Arriving soon'||st==='On the way'?3:STEPS.indexOf(st);return i<0?0:i;}
+function dvWhen(iso){if(!iso)return '';var d=new Date(iso),t=new Date();var same=d.toDateString()===t.toDateString();return (same?'Today':d.toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric'}))+' '+d.toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'});}
+function dvRef(o){return [o.order&&o.src!=='board'?'WO '+e(o.order):'',o.invoice?'Invoice '+e(o.invoice):''].filter(Boolean).join(' &middot; ');}
+function vDeliv(){if(!DV.data){dvLoad();return '<div class="card mut">Loading your deliveries...</div>';}
+  var L=DV.data.orders||[],open=L.filter(function(o){return o.status!=='Delivered';}),done=L.filter(function(o){return o.status==='Delivered';});
+  var h='';
+  if(DV.data.note==='noacct')h+='<div class="msg warn">Paint Masters has not linked your Comcept account to this login yet, so only orders sent from here show. Call your Paint Masters store.</div>';
+  else if(DV.data.note)h+='<div class="msg warn">Live delivery status is not available right now. Try again in a few minutes.</div>';
+  h+='<div class="row" style="margin:4px 0 12px"><h2 style="margin:0;font-weight:900">On the way to you</h2><span class="sp"></span><span class="mut">Updated '+new Date(DV.at).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'})+'</span><button class="btn sm line" onclick="DV.data=null;draw()">Refresh</button></div>';
+  if(!open.length)h+='<div class="card mut">Nothing open right now.</div>';
+  open.forEach(function(o){var k=dvStep(o.status),soon=o.status==='Arriving soon';
+    h+='<div class="card dv'+(soon?' soon':'')+'"><div class="row"><div><b style="font-size:19px">'+e(o.title)+'</b>'+(o.hot?' <span class="chip low">Rush</span>':'')+'<div class="mut">'+[dvRef(o),e(o.sub||''),o.ordered_at?'Ordered '+dvWhen(o.ordered_at):''].filter(Boolean).join(' &middot; ')+'</div></div><span class="sp"></span><span class="dvst">'+e(o.status)+'</span></div>';
+    h+='<div class="steps">'+STEPS.map(function(s,i){var lab=(i===3&&(soon||o.status==='On the way'))?(soon?'Arriving soon':'On the way'):s;return '<div class="st'+(i<k?' dn':'')+(i===k?' cu':'')+'"><i>'+(i<k?'&#10003;':(i+1))+'</i><span>'+lab+'</span></div>';}).join('')+'</div>';
+    if(soon)h+='<div class="msg ok" style="margin:10px 0 0">'+(o.first_stop?'The van just left Paint Masters and you are the first stop.':'The driver just finished the stop before yours. Your delivery is next.')+'</div>';
+    h+='</div>';});
+  h+='<h2 style="margin:22px 0 12px;font-weight:900">Delivered, last '+(DV.data.days||30)+' days</h2>';
+  if(!done.length)h+='<div class="card mut">No deliveries in the last '+(DV.data.days||30)+' days.</div>';
+  else h+='<div class="card" style="padding:0">'+done.map(function(o){return '<div class="dvrow"><div style="flex:1;min-width:0"><b>'+e(o.title)+'</b> <span class="mut">'+dvRef(o)+'</span><div class="mut">Delivered '+dvWhen(o.delivered_at)+(o.received_by?' &middot; received by '+e(o.received_by):'')+(o.sub?' &middot; '+e(o.sub):'')+'</div>'+(o.not_delivered?'<div style="color:#8C1D12;font-weight:700;font-size:14px">Note: '+e(o.not_delivered)+'</div>':'')+'</div><div class="thumbs">'+(o.photos||[]).map(function(id){return '<a href="/api/delivery-photo/'+id+'" target="_blank"><img loading="lazy" src="/api/delivery-photo/'+id+'" alt="Delivery photo"></a>';}).join('')+'</div></div>';}).join('')+'</div>';
+  return h;}
+document.querySelectorAll('nav.tabs button').forEach(function(b){b.onclick=function(){TAB=b.getAttribute('data-t');MSG='';if(TAB==='rohist')RH.data=null;if(TAB==='deliv'&&DV.data&&Date.now()-DV.at>30000)dvLoad();draw();};});
 load();
 `;
 
@@ -625,15 +736,15 @@ function draw(){var m=document.getElementById('m');var h='';
   h+='<div class="card feed"><span class="lbl">Activity, all shops</span>'+S.activity.slice(0,25).map(function(a){return '<div><b>'+e(a.shop_name||'')+(a.dept?' &middot; '+e(a.dept):'')+'</b><br>'+e(a.text)+'<br><span class="mut">'+when(a.at)+(a.who?' &middot; '+e(a.who):'')+'</span></div>';}).join('')+'</div></div><div>'+MSG;MSG='';
   if(CUR==='new')h+=shopForm({});else if(SD)h+=shopView();else h+='<div class="card mut">Pick a shop on the left, or add one.</div>';
   m.innerHTML=h+'</div></div>';}
-function shopForm(s){var st=['Doraville','Conyers','Decatur','Albany'];return '<div class="card"><span class="lbl">'+(s.id?'Shop settings':'Add a shop')+'</span><div class="row" style="margin-top:10px"><div><span class="lbl">Shop name</span><br><input id="sn" value="'+e(s.name)+'" placeholder="Jim Ellis"></div><div><span class="lbl">Department</span><br><input id="sd" value="'+e(s.dept)+'" placeholder="Parts"></div><div><span class="lbl">Servicing store</span><br><select id="ss">'+st.map(function(x){return '<option'+(x===(s.store||'Doraville')?' selected':'')+'>'+x+'</option>';}).join('')+'</select></div></div><div class="row" style="margin-top:10px"><div><span class="lbl">Orders go to (store email)</span><br><input id="se" size="30" value="'+e(s.store_email)+'" placeholder="orders@paintmastersga.com"></div><div><span class="lbl">Comcept bill-to #</span><br><input id="sb" value="'+e(s.bill_to)+'"></div><div><span class="lbl">Comcept ship-to #</span><br><input id="sh" value="'+e(s.ship_to)+'" placeholder="same as bill-to"></div>'+(s.id?'<label><input type="checkbox" id="sa" '+(s.active?'checked':'')+'> Active</label>':'')+'</div><div class="row" style="margin-top:10px"><label><input type="checkbox" id="sst" '+(s.stock_enabled!==0?'checked':'')+'> Stock room &amp; orders</label><label><input type="checkbox" id="sro" '+(s.ro_enabled?'checked':'')+'> Materials by RO</label><label><input type="checkbox" id="spr" '+(s.show_prices?'checked':'')+'> Show list prices to the shop</label><div><span class="lbl">Shop logo (path)</span><br><input id="slg" size="34" value="'+e(s.logo||'')+'" placeholder="/brand/shops/name.png"></div><span class="sp"></span><button class="btn" onclick="saveShop(\''+e(s.id||'')+'\')">Save</button></div></div>';}
-function saveShop(id){post('/admin/api/shop',{id:id||undefined,name:v('sn'),dept:v('sd'),store:v('ss'),store_email:v('se'),bill_to:v('sb'),ship_to:v('sh'),active:id?document.getElementById('sa').checked:true,stock_enabled:document.getElementById('sst').checked,ro_enabled:document.getElementById('sro').checked,show_prices:document.getElementById('spr').checked,logo:v('slg')}).then(function(j){say(j,'Saved');if(j.id)CUR=j.id;load();});}
+function shopForm(s){var st=['Doraville','Conyers','Decatur','Albany'];return '<div class="card"><span class="lbl">'+(s.id?'Shop settings':'Add a shop')+'</span><div class="row" style="margin-top:10px"><div><span class="lbl">Shop name</span><br><input id="sn" value="'+e(s.name)+'" placeholder="Jim Ellis"></div><div><span class="lbl">Department</span><br><input id="sd" value="'+e(s.dept)+'" placeholder="Parts"></div><div><span class="lbl">Servicing store</span><br><select id="ss">'+st.map(function(x){return '<option'+(x===(s.store||'Doraville')?' selected':'')+'>'+x+'</option>';}).join('')+'</select></div></div><div class="row" style="margin-top:10px"><div><span class="lbl">Orders go to (store email)</span><br><input id="se" size="30" value="'+e(s.store_email)+'" placeholder="orders@paintmastersga.com"></div><div><span class="lbl">Comcept bill-to #</span><br><input id="sb" value="'+e(s.bill_to)+'"></div><div><span class="lbl">Comcept ship-to #</span><br><input id="sh" value="'+e(s.ship_to)+'" placeholder="same as bill-to"></div><div><span class="lbl">More accounts for Deliveries</span><br><input id="sac" size="22" value="'+e(s.accounts||'')+'" placeholder="other Comcept #s, commas"></div>'+(s.id?'<label><input type="checkbox" id="sa" '+(s.active?'checked':'')+'> Active</label>':'')+'</div><div class="row" style="margin-top:10px"><label><input type="checkbox" id="sst" '+(s.stock_enabled!==0?'checked':'')+'> Stock room &amp; orders</label><label><input type="checkbox" id="sro" '+(s.ro_enabled?'checked':'')+'> Materials by RO</label><label><input type="checkbox" id="spr" '+(s.show_prices?'checked':'')+'> Show list prices to the shop</label><div><span class="lbl">Shop logo (path)</span><br><input id="slg" size="34" value="'+e(s.logo||'')+'" placeholder="/brand/shops/name.png"></div><span class="sp"></span><button class="btn" onclick="saveShop(\''+e(s.id||'')+'\')">Save</button></div></div>';}
+function saveShop(id){post('/admin/api/shop',{id:id||undefined,name:v('sn'),dept:v('sd'),store:v('ss'),store_email:v('se'),bill_to:v('sb'),ship_to:v('sh'),active:id?document.getElementById('sa').checked:true,stock_enabled:document.getElementById('sst').checked,ro_enabled:document.getElementById('sro').checked,show_prices:document.getElementById('spr').checked,logo:v('slg'),accounts:v('sac')}).then(function(j){say(j,'Saved');if(j.id)CUR=j.id;load();});}
 function shopView(){var s=SD.shop,h=shopForm(s);
   h+='<div class="card"><span class="lbl">Logins</span><table style="margin-top:8px"><tr><th>Login</th><th>Name</th><th>Can order</th><th>Manager</th><th>Active</th><th>Last sign-in</th><th>New password</th></tr>'+SD.users.map(function(u){return '<tr><td class="code">'+e(u.login)+'</td><td>'+e(u.name)+'</td><td><input type="checkbox" '+(u.can_order?'checked':'')+' onchange="post(\'/admin/api/user\',{id:\''+u.id+'\',can_order:this.checked}).then(load)"></td><td><input type="checkbox" '+(u.is_manager?'checked':'')+' onchange="post(\'/admin/api/user\',{id:\''+u.id+'\',is_manager:this.checked}).then(load)"></td><td><input type="checkbox" '+(u.active?'checked':'')+' onchange="post(\'/admin/api/user\',{id:\''+u.id+'\',active:this.checked}).then(load)"></td><td class="mut">'+when(u.last_login)+'</td><td><input id="pw-'+u.id+'" type="text" size="12" placeholder="new password"> <button class="btn sm dark" onclick="post(\'/admin/api/user\',{id:\''+u.id+'\',password:v(\'pw-'+u.id+'\')}).then(function(j){say(j,\'Password changed\');load();})">Set</button></td></tr>';}).join('')+'</table>';
   h+='<div class="row" style="margin-top:12px"><input id="nl" placeholder="login, e.g. jimellis-parts"><input id="nn" placeholder="Department / name"><input id="np" placeholder="password (6+)"><label><input type="checkbox" id="no"> Can order</label><label><input type="checkbox" id="nm"> Manager</label><button class="btn sm" onclick="post(\'/admin/api/user\',{shop_id:\''+e(s.id)+'\',login:v(\'nl\'),name:v(\'nn\'),password:v(\'np\'),can_order:document.getElementById(\'no\').checked,is_manager:document.getElementById(\'nm\').checked}).then(function(j){say(j,\'Login added\');load();})">Add login</button></div></div>';
   if(s.ro_enabled)h+=roCard(s);
   h+='<div class="card"><span class="lbl">Stock room list ('+SD.items.filter(function(i){return i.active;}).length+' items)</span><p class="mut">Paste from Excel: Item code, Description, UOM, Bin, Min, Max (a header row is fine).</p><textarea id="it" rows="5" style="width:100%" placeholder="3M 06345&#9;Hookit disc 6in&#9;BX&#9;A1&#9;2&#9;4"></textarea><div class="row" style="margin-top:8px"><button class="btn sm" onclick="post(\'/admin/api/items\',{shop_id:\''+e(s.id)+'\',mode:\'merge\',text:document.getElementById(\'it\').value}).then(function(j){say(j,\'Loaded \'+j.n+\' items\');load();})">Add / update these</button><button class="btn sm line" onclick="if(confirmReplace())post(\'/admin/api/items\',{shop_id:\''+e(s.id)+'\',mode:\'replace\',text:document.getElementById(\'it\').value}).then(function(j){say(j,\'List replaced (\'+j.n+\' items)\');load();})">Replace the whole list</button></div>';
   h+='<table style="margin-top:12px"><tr><th>Item</th><th>Description</th><th>UOM</th><th>Bin</th><th class="r">Min</th><th class="r">Max</th><th class="r">On hand</th><th>On list</th></tr>'+SD.items.map(function(i){var f=function(k,w){return '<input size="'+w+'" value="'+e(i[k]==null?'':i[k])+'" onchange="setItem(\''+e(i.code)+'\',\''+k+'\',this.value)">';};return '<tr'+(i.active?'':' style="opacity:.45"')+'><td class="code">'+e(i.code)+'</td><td>'+e(i.descr)+'</td><td>'+f('uom',4)+'</td><td>'+f('bin',5)+'</td><td class="r">'+f('min',3)+'</td><td class="r">'+f('max',3)+'</td><td class="r"><b>'+(i.onhand==null?'':i.onhand)+'</b></td><td><input type="checkbox" '+(i.active?'checked':'')+' onchange="setItem(\''+e(i.code)+'\',\'active\',this.checked)"></td></tr>';}).join('')+'</table></div>';
-  h+='<div class="card"><span class="lbl">Orders</span><table style="margin-top:8px"><tr><th>Order</th><th>Sent</th><th>By</th><th>PO</th><th class="r">Lines</th><th>Status</th><th>Email</th><th>Files</th></tr>'+SD.orders.map(function(o){return '<tr><td class="code">WEB-'+o.id+'</td><td>'+when(o.at)+'</td><td>'+e(o.by_name)+'</td><td>'+e(o.po)+'</td><td class="r">'+o.lines.length+'</td><td><select onchange="post(\'/admin/api/order-status\',{id:'+o.id+',status:this.value}).then(load)">'+S.statuses.map(function(x){return '<option'+(x===o.status?' selected':'')+'>'+x+'</option>';}).join('')+'</select></td><td class="mut">'+(String(o.emailed||'').indexOf('ERROR')===0?'<span style="color:#8C1D12">'+e(o.emailed)+'</span>':'Sent')+' <button class="btn sm line" onclick="post(\'/admin/api/order-resend\',{id:'+o.id+'}).then(function(j){say(j,\'Email sent again\');load();})">Resend</button></td><td><a href="/order/'+o.id+'.pdf" target="_blank">PDF</a> &middot; <a href="/order/'+o.id+'.xlsx">Excel</a></td></tr>';}).join('')+'</table>'+(SD.orders.length?'':'<p class="mut">No orders yet.</p>')+'</div>';
+  h+='<div class="card"><span class="lbl">Orders</span><table style="margin-top:8px"><tr><th>Order</th><th>Sent</th><th>By</th><th>PO</th><th class="r">Lines</th><th>Status</th><th>Board WO</th><th>Email</th><th>Files</th></tr>'+SD.orders.map(function(o){return '<tr><td class="code">WEB-'+o.id+'</td><td>'+when(o.at)+'</td><td>'+e(o.by_name)+'</td><td>'+e(o.po)+'</td><td class="r">'+o.lines.length+'</td><td><select onchange="post(\'/admin/api/order-status\',{id:'+o.id+',status:this.value}).then(load)">'+S.statuses.map(function(x){return '<option'+(x===o.status?' selected':'')+'>'+x+'</option>';}).join('')+'</select></td><td><input size="8" value="'+e(o.board_order||'')+'" placeholder="auto" title="The Delivery Board work order this became. Filled in by itself when it can be matched; type to fix it." onchange="post(\'/admin/api/order-link\',{id:'+o.id+',board_order:this.value}).then(function(j){say(j,\'Saved\');load();})"></td><td class="mut">'+(String(o.emailed||'').indexOf('ERROR')===0?'<span style="color:#8C1D12">'+e(o.emailed)+'</span>':'Sent')+' <button class="btn sm line" onclick="post(\'/admin/api/order-resend\',{id:'+o.id+'}).then(function(j){say(j,\'Email sent again\');load();})">Resend</button></td><td><a href="/order/'+o.id+'.pdf" target="_blank">PDF</a> &middot; <a href="/order/'+o.id+'.xlsx">Excel</a></td></tr>';}).join('')+'</table>'+(SD.orders.length?'':'<p class="mut">No orders yet.</p>')+'</div>';
   h+='<div class="card feed"><span class="lbl">Activity</span>'+SD.activity.map(function(a){return '<div>'+e(a.text)+'<br><span class="mut">'+when(a.at)+(a.who?' &middot; '+e(a.who):'')+'</span></div>';}).join('')+'</div>';
   return h;}
 function money(n){return n==null||n===''?'':'$'+(+n).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g,',');}

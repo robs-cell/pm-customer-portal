@@ -23,3 +23,15 @@ automatically with its 90-item list and logo (`public/brand/shops/athens-collisi
 - "Show list prices to the shop" is per shop; other shops stay price-free.
 - "Stock room & orders" can be turned off per shop (Athens: off for now).
 - Paint Masters sees every RO in the admin page and in `/api/staff/feed` (`ros`).
+
+## Cabinets, Painter's Ally, Classes (Dec 8, 2026)
+
+Three more customer tabs. Server side is `src/more.js`; the browser side is `public/portal-more.js`.
+
+- **Cabinets** (read-only): the shop's Paint Masters cabinets from the employee app (spot, part #, item, par,
+  last count, on order). Off until Paint Masters picks the cabinet shop in admin: shop settings > "Cabinets tab shows".
+  No prices, notes or flags are shown.
+- **Painter's Ally** (every login): hardener pick by booth temperature and humidity (same product list as the
+  employee app's Paint Tech, including product edits made there), "Use today's weather" for the servicing
+  store's city, timers kept on that computer, and jobs by RO with a paint-hours clock (table `cp_jobs`).
+- **Classes** (every login): training links. Edit them in admin: "Classes tab links, all shops".

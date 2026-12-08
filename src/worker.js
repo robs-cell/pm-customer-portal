@@ -4,6 +4,7 @@
 import { woXlsx } from './xlsx.js';
 import { orderPdf } from './pdf.js';
 import { ATHENS_ITEMS } from './athens.js';
+import { MORE_DDL, MORE_ALTERS, moreApi, hasCabinets, cabShopNames, classLinks, saveClassLinks, linksToLines } from './more.js';
 
 const AM = 'https://api.agentmail.to/v0', FROM_INBOX = 'pmrequests@agentmail.to';
 const STATUSES = ['Sent', 'Received', 'Packed', 'On the van', 'Delivered', 'Canceled'];
@@ -37,8 +38,8 @@ const ALTERS = [
 let READY = false;
 async function ensure(env) {
   if (READY) return;
-  await env.DB.batch(DDL.map((q) => env.DB.prepare(q)));
-  for (const q of ALTERS) { try { await env.DB.prepare(q).run(); } catch (e) { /* column already there */ } }
+  await env.DB.batch(DDL.concat(MORE_DDL).map((q) => env.DB.prepare(q)));
+  for (const q of ALTERS.concat(MORE_ALTERS)) { try { await env.DB.prepare(q).run(); } catch (e) { /* column already there */ } }
   await seedAthens(env);
   READY = true;
 }
@@ -91,7 +92,7 @@ async function userFrom(req, env) {
   const [uid, exp, sig] = c.split('.');
   if (!uid || !exp || !sig || Date.now() > +exp) return null;
   if (!sameStr(sig, await hmac(await secret(env), 'u.' + uid + '.' + exp))) return null;
-  const u = await env.DB.prepare('SELECT u.id, u.shop_id, u.login, u.name, u.can_order, u.is_manager, s.name shop_name, s.dept, s.store, s.store_email, s.bill_to, s.ship_to, s.accounts, s.active shop_active, s.ro_enabled, s.show_prices, s.stock_enabled, s.logo FROM cp_users u JOIN cp_shops s ON s.id = u.shop_id WHERE u.id = ? AND u.active = 1').bind(uid).first();
+  const u = await env.DB.prepare('SELECT u.id, u.shop_id, u.login, u.name, u.can_order, u.is_manager, s.name shop_name, s.dept, s.store, s.store_email, s.bill_to, s.ship_to, s.accounts, s.active shop_active, s.ro_enabled, s.show_prices, s.stock_enabled, s.logo, s.cab_shop FROM cp_users u JOIN cp_shops s ON s.id = u.shop_id WHERE u.id = ? AND u.active = 1').bind(uid).first();
   return u && u.shop_active ? u : null;
 }
 async function isAdmin(req, env) {
@@ -218,6 +219,7 @@ async function deliveriesFor(env, shop, shopId) {
 async function customerApi(req, env, u, url) {
   const p = url.pathname;
   if (p === '/api/deliveries') return J(await deliveriesFor(env, u, u.shop_id));
+  if (p === '/api/cabinets' || p === '/api/classes' || p.startsWith('/api/pa')) return moreApi(req, env, u, url, activity);
   const ph = p.match(/^\/api\/delivery-photo\/(\d+)$/);
   if (ph) {
     if (!env.BOARD) return new Response('Not found', { status: 404 });
@@ -392,7 +394,7 @@ async function adminApi(req, env, url) {
   if (p === '/admin/api/state') {
     const shops = (await env.DB.prepare("SELECT s.*, (SELECT COUNT(*) FROM cp_items i WHERE i.shop_id = s.id AND i.active = 1) items, (SELECT COUNT(*) FROM cp_items i WHERE i.shop_id = s.id AND i.active = 1 AND i.onhand IS NOT NULL AND i.min IS NOT NULL AND i.onhand < i.min) low, (SELECT COUNT(*) FROM cp_orders o WHERE o.shop_id = s.id AND o.status NOT IN ('Delivered','Canceled')) open FROM cp_shops s ORDER BY s.name, s.dept").all()).results;
     const act = (await env.DB.prepare('SELECT a.*, s.name shop_name, s.dept FROM cp_activity a LEFT JOIN cp_shops s ON s.id = a.shop_id ORDER BY a.id DESC LIMIT 60').all()).results;
-    return J({ ok: true, shops, activity: act, statuses: STATUSES, mailReady: !!env.AGENTMAIL_KEY });
+    return J({ ok: true, shops, activity: act, statuses: STATUSES, mailReady: !!env.AGENTMAIL_KEY, cabShops: await cabShopNames(env), classes: linksToLines(await classLinks(env)) });
   }
   if (p === '/admin/api/shop' && req.method === 'GET') {
     const id = url.searchParams.get('id');
@@ -411,10 +413,10 @@ async function adminApi(req, env, url) {
     const name = String(body.name || '').trim(); if (!name) return J({ error: 'Shop name is required' }, 400);
     const dept = String(body.dept || '').trim(), store = String(body.store || '').trim();
     const email = String(body.store_email || STORE_EMAIL[store] || '').trim();
-    const f = [name, dept, store, email, String(body.bill_to || '').trim(), String(body.ship_to || '').trim(), body.active === false ? 0 : 1, body.ro_enabled ? 1 : 0, body.show_prices ? 1 : 0, body.stock_enabled === false ? 0 : 1, String(body.logo || '').trim().slice(0, 200), String(body.accounts || '').trim().slice(0, 300)];
-    if (body.id) { await env.DB.prepare('UPDATE cp_shops SET name=?, dept=?, store=?, store_email=?, bill_to=?, ship_to=?, active=?, ro_enabled=?, show_prices=?, stock_enabled=?, logo=?, accounts=? WHERE id=?').bind(...f, body.id).run(); return J({ ok: true, id: body.id }); }
+    const f = [name, dept, store, email, String(body.bill_to || '').trim(), String(body.ship_to || '').trim(), body.active === false ? 0 : 1, body.ro_enabled ? 1 : 0, body.show_prices ? 1 : 0, body.stock_enabled === false ? 0 : 1, String(body.logo || '').trim().slice(0, 200), String(body.accounts || '').trim().slice(0, 300), String(body.cab_shop || '').trim().slice(0, 120)];
+    if (body.id) { await env.DB.prepare('UPDATE cp_shops SET name=?, dept=?, store=?, store_email=?, bill_to=?, ship_to=?, active=?, ro_enabled=?, show_prices=?, stock_enabled=?, logo=?, accounts=?, cab_shop=? WHERE id=?').bind(...f, body.id).run(); return J({ ok: true, id: body.id }); }
     let id = slugify(name + ' ' + dept); if (await env.DB.prepare('SELECT 1 FROM cp_shops WHERE id = ?').bind(id).first()) id += '-' + randHex(2);
-    await env.DB.prepare('INSERT INTO cp_shops (name, dept, store, store_email, bill_to, ship_to, active, ro_enabled, show_prices, stock_enabled, logo, accounts, id, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(...f, id, now()).run();
+    await env.DB.prepare('INSERT INTO cp_shops (name, dept, store, store_email, bill_to, ship_to, active, ro_enabled, show_prices, stock_enabled, logo, accounts, cab_shop, id, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(...f, id, now()).run();
     await activity(env, id, 'Paint Masters', 'setup', 'Shop added to the portal');
     return J({ ok: true, id });
   }
@@ -484,6 +486,7 @@ async function adminApi(req, env, url) {
     await activity(env, body.shop_id, 'Paint Masters', 'setup', 'Tech added: ' + name);
     return J({ ok: true });
   }
+  if (p === '/admin/api/classes' && req.method === 'POST') { const r = await saveClassLinks(env, body.text); return J(r, r.error ? 400 : 200); }
   if (p === '/admin/api/order-link' && req.method === 'POST') {
     const wo = String(body.board_order || '').trim().replace(/[^0-9A-Za-z-]/g, '').slice(0, 20);
     await env.DB.prepare('UPDATE cp_orders SET board_order = ? WHERE id = ?').bind(wo || null, body.id).run();
@@ -543,6 +546,10 @@ tr.used td{background:#EAF3FF}tr.used td.code{color:#14509A}
 .rohead input#rono{font-size:22px;font-weight:900;width:190px}
 tr.void td{color:#8A96A6;text-decoration:line-through}
 @media(max-width:700px){.qb{min-width:34px;height:38px}input.q{width:72px}}
+.seg{display:flex;gap:0;border:2px solid var(--ink);border-radius:12px;overflow:hidden}.seg button{font:900 15px Lato,system-ui,sans-serif;padding:9px 16px;border:0;background:#fff;color:var(--ink);cursor:pointer}.seg button.on{background:var(--ink);color:#fff}
+.pacard .big,.job .big{font-size:30px;font-weight:900;line-height:1.15}.pacard{border-left:8px solid var(--blue)}select{max-width:100%}.row>div{max-width:100%;min-width:0}.palines{margin:12px 0 8px;padding-left:20px;line-height:1.6}.job.run{border:2px solid var(--green);background:#F3FBF5}.job .big.over{color:var(--red)}
+.tmgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}.tmr{background:#fff;border:1px solid var(--line);border-radius:14px;padding:16px 18px;display:flex;flex-direction:column;gap:8px;align-items:flex-start}.tmr b{font-size:44px;line-height:1;font-variant-numeric:tabular-nums}.tmr.done{background:#FDECEA;border:2px solid var(--red)}.tmr.done b{color:var(--red)}
+.clsgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}a.cls{display:flex;flex-direction:column;gap:6px;text-decoration:none;color:var(--ink);margin:0}a.cls:hover{border-color:var(--blue)}a.cls b{font-size:18px}a.cls .go{color:var(--blue);font-weight:900;margin-top:auto}
 `;
 const HEADER = (sub, right, logo) => '<header><img src="/brand/pm-white.png" alt="Paint Masters">' + (logo ? '<span class="cologo"><img src="' + esc(logo) + '" alt=""></span>' : '') + '<span class="sep"></span><div><h1>Customer Portal</h1><div class="sub">' + sub + '</div></div><span class="sp"></span>' + (right || '') + '</header><div class="bar"></div>';
 
@@ -576,9 +583,10 @@ function loginPage(err) {
 function appPage(u) {
   const stock = u.stock_enabled !== 0, ro = !!u.ro_enabled;
   const tabs = (ro ? '<button data-t="ro">RO materials</button><button data-t="rohist">RO history</button>' + (u.is_manager ? '<button data-t="setup">Techs &amp; items</button>' : '') : '') +
-    (stock ? '<button data-t="stock">Stock room</button><button data-t="count">Count</button><button data-t="order">Order</button><button data-t="hist">History</button>' : '') + '<button data-t="deliv">Deliveries</button>';
+    (stock ? '<button data-t="stock">Stock room</button><button data-t="count">Count</button><button data-t="order">Order</button><button data-t="hist">History</button>' : '') + '<button data-t="deliv">Deliveries</button>' +
+    (u.has_cabs ? '<button data-t="cab">Cabinets</button>' : '') + '<button data-t="pa">Painter&#39;s Ally</button><button data-t="cls">Classes</button>';
   return HEAD('Customer Portal - ' + u.shop_name) + HEADER(esc(u.shop_name) + (u.dept ? ' &middot; ' + esc(u.dept) : '') + ' &middot; Serviced by Paint Masters ' + esc(u.store || ''), '<span class="sub">' + esc(u.login) + (u.is_manager ? ' (manager)' : '') + '</span><a href="/logout">Sign out</a>', u.logo || '') +
-    '<nav class="tabs">' + tabs + '</nav><main id="m">Loading...</main><script>var FIRST_TAB=' + JSON.stringify(ro ? 'ro' : 'stock') + ';' + APP_JS + '</script></body></html>';
+    '<nav class="tabs">' + tabs + '</nav><main id="m">Loading...</main><script src="/portal-more.js?v=20261208"></script><script>var FIRST_TAB=' + JSON.stringify(ro ? 'ro' : stock ? 'stock' : 'deliv') + ';' + APP_JS + '</script></body></html>';
 }
 
 const APP_JS = String.raw`
@@ -592,7 +600,7 @@ function need(i){if(i.onhand==null||i.min==null||i.onhand>=i.min)return 0;var to
 function load(){return fetch('/api/me',{cache:'no-store'}).then(function(r){if(r.status===401){location.href='/';return null;}return r.json();}).then(function(j){if(j){D=j;draw();}});}
 function post(url,body){return fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}).then(function(r){return r.json();});}
 function byBin(list,fn){var h='',last=null;list.forEach(function(i){var b=i.bin||'No bin';if(b!==last){h+='<tr class="bin"><td colspan="9">'+e(b)+'</td></tr>';last=b;}h+=fn(i);});return h;}
-function draw(){if(!D)return;document.querySelectorAll('nav.tabs button').forEach(function(b){b.className=b.getAttribute('data-t')===TAB?'on':'';});var m=document.getElementById('m');m.innerHTML=({stock:vStock,count:vCount,order:vOrder,hist:vHist,ro:vRO,rohist:vROHist,setup:vSetup,deliv:vDeliv})[TAB]();if(TAB==='order')drawPick();if(TAB==='ro')drawROrows();}
+function draw(){if(!D)return;document.querySelectorAll('nav.tabs button').forEach(function(b){b.className=b.getAttribute('data-t')===TAB?'on':'';});var m=document.getElementById('m');m.innerHTML=({stock:vStock,count:vCount,order:vOrder,hist:vHist,ro:vRO,rohist:vROHist,setup:vSetup,deliv:vDeliv,cab:vCabs,pa:vPA,cls:vClasses})[TAB]();if(TAB==='order')drawPick();if(TAB==='ro')drawROrows();if(window.moreAfter)moreAfter(TAB);}
 function vStock(){var it=D.items,low=it.filter(function(i){return need(i)>0;}).length,unc=it.filter(function(i){return i.onhand==null;}).length,last=it.reduce(function(a,i){return i.counted_at&&i.counted_at>a?i.counted_at:a;},'');
   var h='<div class="kpis"><div class="kpi"><span class="lbl">Items</span><b>'+it.length+'</b></div><div class="kpi low"><span class="lbl">Below min</span><b>'+low+'</b></div><div class="kpi"><span class="lbl">Not counted yet</span><b>'+unc+'</b></div><div class="kpi"><span class="lbl">Last count</span><b style="font-size:20px;padding-top:8px">'+(last?when(last):'Never')+'</b></div></div>';
   if(!it.length)return h+'<div class="card">Your stock room list is being set up by Paint Masters.</div>';
@@ -733,11 +741,11 @@ function load(){return get('/admin/api/state').then(function(j){S=j;if(CUR)retur
 function draw(){var m=document.getElementById('m');var h='';
   if(!S.mailReady)h+='<div class="msg warn">Order emails are off until the AGENTMAIL_KEY secret is added in Cloudflare. Orders are still saved here.</div>';
   h+='<div class="grid2"><div><div class="card"><span class="lbl">Shops</span><div style="margin-top:10px">'+S.shops.map(function(s){return '<button class="shopbtn'+(s.id===CUR?' on':'')+'" onclick="CUR=\''+e(s.id)+'\';load()"><b>'+e(s.name)+(s.dept?' &middot; '+e(s.dept):'')+'</b><span class="mut">'+e(s.store||'')+' &middot; '+s.items+' items'+(s.low?' &middot; '+s.low+' low':'')+(s.open?' &middot; '+s.open+' open order'+(s.open>1?'s':''):'')+(s.active?'':' &middot; OFF')+'</span></button>';}).join('')+'<button class="shopbtn'+(CUR==='new'?' on':'')+'" onclick="CUR=\'new\';SD=null;draw()"><b>+ Add a shop</b></button></div></div>';
-  h+='<div class="card feed"><span class="lbl">Activity, all shops</span>'+S.activity.slice(0,25).map(function(a){return '<div><b>'+e(a.shop_name||'')+(a.dept?' &middot; '+e(a.dept):'')+'</b><br>'+e(a.text)+'<br><span class="mut">'+when(a.at)+(a.who?' &middot; '+e(a.who):'')+'</span></div>';}).join('')+'</div></div><div>'+MSG;MSG='';
+  h+='<div class="card feed"><span class="lbl">Activity, all shops</span>'+S.activity.slice(0,25).map(function(a){return '<div><b>'+e(a.shop_name||'')+(a.dept?' &middot; '+e(a.dept):'')+'</b><br>'+e(a.text)+'<br><span class="mut">'+when(a.at)+(a.who?' &middot; '+e(a.who):'')+'</span></div>';}).join('')+'</div><div class="card"><span class="lbl">Classes tab links, all shops</span><p class="mut" style="margin:6px 0">One per line: Title | https://link | short note. Save it empty to go back to the starter list.</p><textarea id="clt" rows="7" style="width:100%;font-size:13px">'+e(S.classes||'')+'</textarea><button class="btn sm" style="margin-top:8px" onclick="post(\'/admin/api/classes\',{text:document.getElementById(\'clt\').value}).then(function(j){say(j,\'Class links saved\');load();})">Save links</button></div></div><div>'+MSG;MSG='';
   if(CUR==='new')h+=shopForm({});else if(SD)h+=shopView();else h+='<div class="card mut">Pick a shop on the left, or add one.</div>';
   m.innerHTML=h+'</div></div>';}
-function shopForm(s){var st=['Doraville','Conyers','Decatur','Albany'];return '<div class="card"><span class="lbl">'+(s.id?'Shop settings':'Add a shop')+'</span><div class="row" style="margin-top:10px"><div><span class="lbl">Shop name</span><br><input id="sn" value="'+e(s.name)+'" placeholder="Jim Ellis"></div><div><span class="lbl">Department</span><br><input id="sd" value="'+e(s.dept)+'" placeholder="Parts"></div><div><span class="lbl">Servicing store</span><br><select id="ss">'+st.map(function(x){return '<option'+(x===(s.store||'Doraville')?' selected':'')+'>'+x+'</option>';}).join('')+'</select></div></div><div class="row" style="margin-top:10px"><div><span class="lbl">Orders go to (store email)</span><br><input id="se" size="30" value="'+e(s.store_email)+'" placeholder="orders@paintmastersga.com"></div><div><span class="lbl">Comcept bill-to #</span><br><input id="sb" value="'+e(s.bill_to)+'"></div><div><span class="lbl">Comcept ship-to #</span><br><input id="sh" value="'+e(s.ship_to)+'" placeholder="same as bill-to"></div><div><span class="lbl">More accounts for Deliveries</span><br><input id="sac" size="22" value="'+e(s.accounts||'')+'" placeholder="other Comcept #s, commas"></div>'+(s.id?'<label><input type="checkbox" id="sa" '+(s.active?'checked':'')+'> Active</label>':'')+'</div><div class="row" style="margin-top:10px"><label><input type="checkbox" id="sst" '+(s.stock_enabled!==0?'checked':'')+'> Stock room &amp; orders</label><label><input type="checkbox" id="sro" '+(s.ro_enabled?'checked':'')+'> Materials by RO</label><label><input type="checkbox" id="spr" '+(s.show_prices?'checked':'')+'> Show list prices to the shop</label><div><span class="lbl">Shop logo (path)</span><br><input id="slg" size="34" value="'+e(s.logo||'')+'" placeholder="/brand/shops/name.png"></div><span class="sp"></span><button class="btn" onclick="saveShop(\''+e(s.id||'')+'\')">Save</button></div></div>';}
-function saveShop(id){post('/admin/api/shop',{id:id||undefined,name:v('sn'),dept:v('sd'),store:v('ss'),store_email:v('se'),bill_to:v('sb'),ship_to:v('sh'),active:id?document.getElementById('sa').checked:true,stock_enabled:document.getElementById('sst').checked,ro_enabled:document.getElementById('sro').checked,show_prices:document.getElementById('spr').checked,logo:v('slg'),accounts:v('sac')}).then(function(j){say(j,'Saved');if(j.id)CUR=j.id;load();});}
+function shopForm(s){var st=['Doraville','Conyers','Decatur','Albany'];return '<div class="card"><span class="lbl">'+(s.id?'Shop settings':'Add a shop')+'</span><div class="row" style="margin-top:10px"><div><span class="lbl">Shop name</span><br><input id="sn" value="'+e(s.name)+'" placeholder="Jim Ellis"></div><div><span class="lbl">Department</span><br><input id="sd" value="'+e(s.dept)+'" placeholder="Parts"></div><div><span class="lbl">Servicing store</span><br><select id="ss">'+st.map(function(x){return '<option'+(x===(s.store||'Doraville')?' selected':'')+'>'+x+'</option>';}).join('')+'</select></div></div><div class="row" style="margin-top:10px"><div><span class="lbl">Orders go to (store email)</span><br><input id="se" size="30" value="'+e(s.store_email)+'" placeholder="orders@paintmastersga.com"></div><div><span class="lbl">Comcept bill-to #</span><br><input id="sb" value="'+e(s.bill_to)+'"></div><div><span class="lbl">Comcept ship-to #</span><br><input id="sh" value="'+e(s.ship_to)+'" placeholder="same as bill-to"></div><div><span class="lbl">More accounts for Deliveries</span><br><input id="sac" size="22" value="'+e(s.accounts||'')+'" placeholder="other Comcept #s, commas"></div>'+(s.id?'<label><input type="checkbox" id="sa" '+(s.active?'checked':'')+'> Active</label>':'')+'</div><div class="row" style="margin-top:10px"><label><input type="checkbox" id="sst" '+(s.stock_enabled!==0?'checked':'')+'> Stock room &amp; orders</label><label><input type="checkbox" id="sro" '+(s.ro_enabled?'checked':'')+'> Materials by RO</label><label><input type="checkbox" id="spr" '+(s.show_prices?'checked':'')+'> Show list prices to the shop</label><div><span class="lbl">Shop logo (path)</span><br><input id="slg" size="34" value="'+e(s.logo||'')+'" placeholder="/brand/shops/name.png"></div><div><span class="lbl">Cabinets tab shows</span><br><select id="scb"><option value="">Off (no Cabinets tab)</option>'+(S.cabShops||[]).map(function(x){return '<option'+(x===(s.cab_shop||'')?' selected':'')+'>'+e(x)+'</option>';}).join('')+'</select></div><span class="sp"></span><button class="btn" onclick="saveShop(\''+e(s.id||'')+'\')">Save</button></div></div>';}
+function saveShop(id){post('/admin/api/shop',{id:id||undefined,name:v('sn'),dept:v('sd'),store:v('ss'),store_email:v('se'),bill_to:v('sb'),ship_to:v('sh'),active:id?document.getElementById('sa').checked:true,stock_enabled:document.getElementById('sst').checked,ro_enabled:document.getElementById('sro').checked,show_prices:document.getElementById('spr').checked,logo:v('slg'),accounts:v('sac'),cab_shop:v('scb')}).then(function(j){say(j,'Saved');if(j.id)CUR=j.id;load();});}
 function shopView(){var s=SD.shop,h=shopForm(s);
   h+='<div class="card"><span class="lbl">Logins</span><table style="margin-top:8px"><tr><th>Login</th><th>Name</th><th>Can order</th><th>Manager</th><th>Active</th><th>Last sign-in</th><th>New password</th></tr>'+SD.users.map(function(u){return '<tr><td class="code">'+e(u.login)+'</td><td>'+e(u.name)+'</td><td><input type="checkbox" '+(u.can_order?'checked':'')+' onchange="post(\'/admin/api/user\',{id:\''+u.id+'\',can_order:this.checked}).then(load)"></td><td><input type="checkbox" '+(u.is_manager?'checked':'')+' onchange="post(\'/admin/api/user\',{id:\''+u.id+'\',is_manager:this.checked}).then(load)"></td><td><input type="checkbox" '+(u.active?'checked':'')+' onchange="post(\'/admin/api/user\',{id:\''+u.id+'\',active:this.checked}).then(load)"></td><td class="mut">'+when(u.last_login)+'</td><td><input id="pw-'+u.id+'" type="text" size="12" placeholder="new password"> <button class="btn sm dark" onclick="post(\'/admin/api/user\',{id:\''+u.id+'\',password:v(\'pw-'+u.id+'\')}).then(function(j){say(j,\'Password changed\');load();})">Set</button></td></tr>';}).join('')+'</table>';
   h+='<div class="row" style="margin-top:12px"><input id="nl" placeholder="login, e.g. jimellis-parts"><input id="nn" placeholder="Department / name"><input id="np" placeholder="password (6+)"><label><input type="checkbox" id="no"> Can order</label><label><input type="checkbox" id="nm"> Manager</label><button class="btn sm" onclick="post(\'/admin/api/user\',{shop_id:\''+e(s.id)+'\',login:v(\'nl\'),name:v(\'nn\'),password:v(\'np\'),can_order:document.getElementById(\'no\').checked,is_manager:document.getElementById(\'nm\').checked}).then(function(j){say(j,\'Login added\');load();})">Add login</button></div></div>';
@@ -833,7 +841,7 @@ export default {
       if (!u) return J({ error: 'Sign in first' }, 401);
       try { return (await customerApi(req, env, u, url)) || J({ error: 'Not found' }, 404); } catch (e) { return J({ error: String(e.message || e) }, 500); }
     }
-    if (p === '/') return H(u ? appPage(u) : loginPage(''));
+    if (p === '/') { if (u) u.has_cabs = await hasCabinets(env, u).catch(() => false); return H(u ? appPage(u) : loginPage('')); }
     return new Response('Not found', { status: 404 });
   },
 };

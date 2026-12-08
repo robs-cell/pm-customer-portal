@@ -87,7 +87,19 @@ async function pwHash(pass, salt) {
 }
 const sameStr = (a, b) => { if (a.length !== b.length) return false; let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0; };
 
+// View as this shop (Dec 8, 2026): Paint Masters admins and the shop's salesman open the portal as a shop from the employee app.
+// The link is signed with this portal's key and lasts 2 hours. The view is read-only: every change is refused.
+async function viewFrom(req, env) {
+  const c = cookie(req, 'cpv'); if (!c) return null;
+  const [shop, exp, who, sig] = c.split('|');
+  if (!shop || !exp || !sig || Date.now() > +exp) return null;
+  if (!sameStr(sig, await hmac(await secret(env), 'view.' + shop + '.' + exp + '.' + who))) return null;
+  const s = await env.DB.prepare('SELECT * FROM cp_shops WHERE id = ? AND active = 1').bind(shop).first();
+  if (!s) return null;
+  return { id: 'staff-view', view_only: true, viewer: who || 'Paint Masters', shop_id: s.id, login: 'Paint Masters view', name: who || 'Paint Masters', can_order: 0, is_manager: 0, shop_name: s.name, dept: s.dept, store: s.store, store_email: s.store_email, bill_to: s.bill_to, ship_to: s.ship_to, accounts: s.accounts, shop_active: 1, ro_enabled: s.ro_enabled, show_prices: s.show_prices, stock_enabled: s.stock_enabled, logo: s.logo, cab_shop: s.cab_shop };
+}
 async function userFrom(req, env) {
+  const v = await viewFrom(req, env); if (v) return v;
   const c = cookie(req, 'cps'); if (!c) return null;
   const [uid, exp, sig] = c.split('.');
   if (!uid || !exp || !sig || Date.now() > +exp) return null;
@@ -586,7 +598,7 @@ function appPage(u) {
     (stock ? '<button data-t="stock">Stock room</button><button data-t="count">Count</button><button data-t="order">Order</button><button data-t="hist">History</button>' : '') + '<button data-t="deliv">Deliveries</button>' +
     (u.has_cabs ? '<button data-t="cab">Cabinets</button>' : '') + '<button data-t="pa">Painter&#39;s Ally</button><button data-t="cls">Classes</button>';
   return HEAD('Customer Portal - ' + u.shop_name) + HEADER(esc(u.shop_name) + (u.dept ? ' &middot; ' + esc(u.dept) : '') + ' &middot; Serviced by Paint Masters ' + esc(u.store || ''), '<span class="sub">' + esc(u.login) + (u.is_manager ? ' (manager)' : '') + '</span><a href="/logout">Sign out</a>', u.logo || '') +
-    '<nav class="tabs">' + tabs + '</nav><main id="m">Loading...</main><script src="/pa-catalog.js"></script><script src="/portal-more.js?v=20261208b"></script><script>var FIRST_TAB=' + JSON.stringify(ro ? 'ro' : stock ? 'stock' : 'deliv') + ';' + APP_JS + '</script></body></html>';
+    (u.view_only ? '<div style="background:#F2A900;color:#111418;font-weight:900;padding:10px 24px;text-align:center">Paint Masters view of ' + esc(u.shop_name) + (u.dept ? ' ' + esc(u.dept) : '') + ' &middot; view only, nothing you tap is saved &middot; <a href="/logout" style="color:#111418">Close this view</a></div>' : '') + '<nav class="tabs">' + tabs + '</nav><main id="m">Loading...</main><script src="/pa-catalog.js"></script><script src="/portal-more.js?v=20261208b"></script><script>var FIRST_TAB=' + JSON.stringify(ro ? 'ro' : stock ? 'stock' : 'deliv') + ';' + APP_JS + '</script></body></html>';
 }
 
 const APP_JS = String.raw`
@@ -823,7 +835,13 @@ export default {
       const exp = Date.now() + 30 * 86400e3, sig = await hmac(await secret(env), 'u.' + u.id + '.' + exp);
       return new Response(null, { status: 303, headers: { location: '/', 'set-cookie': 'cps=' + u.id + '.' + exp + '.' + sig + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000' + secure } });
     }
-    if (p === '/logout') return new Response(null, { status: 303, headers: { location: '/', 'set-cookie': 'cps=; Path=/; Max-Age=0' } });
+    if (p === '/view') {
+      const sh = url.searchParams.get('s') || '', exp = url.searchParams.get('e') || '', who = (url.searchParams.get('w') || '').replace(/[|;,]/g, ''), sig = url.searchParams.get('g') || '';
+      if (!sh || !(+exp > Date.now()) || !sameStr(sig, await hmac(await secret(env), 'view.' + sh + '.' + exp + '.' + who))) return H(loginPage('That view link has expired. Open it again from the Paint Masters app.'), 403);
+      await activity(env, sh, who || 'Paint Masters', 'staff', 'Paint Masters opened the shop view');
+      return new Response(null, { status: 303, headers: { location: '/', 'set-cookie': 'cpv=' + encodeURIComponent([sh, exp, who, sig].join('|')) + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=7200' + secure } });
+    }
+    if (p === '/logout') { const h = new Headers({ location: '/' }); h.append('set-cookie', 'cps=; Path=/; Max-Age=0'); h.append('set-cookie', 'cpv=; Path=/; Max-Age=0'); return new Response(null, { status: 303, headers: h }); }
 
     const mr = p.match(/^\/ro\/(\d+)$/);
     if (mr) {
@@ -840,6 +858,7 @@ export default {
     const u = await userFrom(req, env);
     if (p.startsWith('/api/')) {
       if (!u) return J({ error: 'Sign in first' }, 401);
+      if (u.view_only && req.method !== 'GET') return J({ error: 'View only. You are looking at this shop as Paint Masters, so nothing can be changed here.' }, 403);
       try { return (await customerApi(req, env, u, url)) || J({ error: 'Not found' }, 404); } catch (e) { return J({ error: String(e.message || e) }, 500); }
     }
     if (p === '/') { if (u) u.has_cabs = await hasCabinets(env, u).catch(() => false); return H(u ? appPage(u) : loginPage('')); }

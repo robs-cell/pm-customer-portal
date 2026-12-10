@@ -35,3 +35,17 @@ Three more customer tabs. Server side is `src/more.js`; the browser side is `pub
   employee app's Paint Tech, including product edits made there), "Use today's weather" for the servicing
   store's city, timers kept on that computer, and jobs by RO with a paint-hours clock (table `cp_jobs`).
 - **Classes** (every login): training links. Edit them in admin: "Classes tab links, all shops".
+
+## Billables (Dec 10, 2026)
+
+A shop bills its insurer for materials that are not on the estimate (2-part adhesives, seam sealer, cavity wax...).
+Server: `src/billables.js`, invoice PDF: `src/billpdf.js`, browser: `public/portal-bill.js`, 3M list prices: `src/bill-prices.js`.
+
+- **Off for every shop.** Only the Paint Masters admin turns it on: admin > shop settings > "Billables". Shops with it off have no tab and the API refuses them.
+- Flow: job (RO, vehicle, VIN, insurer, claim, adjuster) > repair types > materials (suggested per repair type, tick and set qty) > photos > invoice PDF on the shop's own heading > track Waiting / Paid / Short-paid / Denied.
+- **List price always.** The 3M list (April 2026, 2,471 core items) ships in the code; more list prices are pasted in admin ("Add list prices", table `cp_bill_prices`). No net or customer pricing is stored.
+- Custom lines: only items with a list price on file, and, when the employee app's Comcept item list (`items`) has that brand loaded, only codes on it.
+- Repair types are the same for every shop and edited in admin ("Billables repair types, all shops").
+- Tax: each shop sets its own rate under "Invoice heading & tax" (0 by default).
+- Not built: emailing the insurer from Paint Masters (the shop sends the PDF itself), free vs paid plan.
+- Tables: `cp_bill_jobs`, `cp_bill_photos`, `cp_bill_prices`; shop columns `bill_enabled`, `bill_head`, `bill_tax`. Invoice file: `/bill/<id>.pdf`.

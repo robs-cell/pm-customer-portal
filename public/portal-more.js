@@ -1,7 +1,7 @@
 /* Paint Masters Customer Portal: Cabinets, Painter's Ally, Classes. The product list (TKD and the pick rules) comes from /pa-catalog.js, which the portal reads from the employee app. */
 
 /* ---------- shared ---------- */
-var PA={data:null,busy:false,sub:'pick',prod:'8820',t:'',rh:'',job:'panel',wx:'',wxBusy:false,err:''},CB={data:null,busy:false,f:''},CLS={data:null,busy:false};
+var PA={data:null,busy:false,sub:'pick',prod:'8820',t:'',rh:'',job:'panel',wx:'',wxBusy:false,err:''},CB={data:null,busy:false,f:'',view:'pic'},CLS={data:null,busy:false};
 try{var _s=JSON.parse(localStorage.getItem('pa_set')||'{}');if(_s.prod)PA.prod=_s.prod;if(_s.job)PA.job=_s.job;if(_s.sub)PA.sub=_s.sub;if(_s.by)PA.by=_s.by;}catch(x){}
 function paSave(){try{localStorage.setItem('pa_set',JSON.stringify({prod:PA.prod,job:PA.job,sub:PA.sub,by:PA.by||''}));}catch(x){}}
 function getJ(u){return fetch(u,{cache:'no-store'}).then(function(r){if(r.status===401){location.href='/';return null;}return r.json();});}
@@ -18,10 +18,16 @@ function vCabs(){if(!CB.data){cbLoad();return '<div class="card mut">Loading you
   var h='<div class="kpis"><div class="kpi"><span class="lbl">Cabinets</span><b>'+C.length+'</b></div><div class="kpi"><span class="lbl">Items stocked</span><b>'+all.length+'</b></div><div class="kpi'+(low?' low':'')+'"><span class="lbl">Below par at last count</span><b>'+low+'</b></div><div class="kpi"><span class="lbl">On order now</span><b>'+on+'</b></div></div>';
   h+='<div class="card"><div class="row"><div><b style="font-size:19px">Your Paint Masters cabinets</b><div class="mut">Paint Masters counts and refills these for you. Par is the full amount each spot should hold.'+(CB.data.lastOrder?' Last refill order: '+dShort(CB.data.lastOrder)+'.':'')+' Need something sooner? Call your store.</div></div><span class="sp"></span><input id="cbf" placeholder="Find a part or item" value="'+e(CB.f)+'" oninput="CB.f=this.value;cbRows()" style="min-width:220px"><button class="btn sm line" onclick="CB.data=null;draw()">Refresh</button></div></div><div id="cbrows"></div>';
   return h;}
+function cbPicTap(id,i){var b=window.cabPicBin&&cabPicBin(id,i),el=document.getElementById('cbd_'+id);if(!b||!el)return;
+  el.innerHTML='<b>'+e(b.bin)+'</b> &middot; <b class="code">'+e(b.code)+'</b> '+e(b.item)+(b.unit?' ('+e(b.unit)+')':'')+'<br>Par <b>'+nq(b.par)+'</b> &middot; Last count <b>'+nq(b.oh)+'</b>'+(b.on?' &middot; On order <b>'+nq(b.on)+'</b>':'')+(cbLow(b)?' &middot; <span class="chip low">Below par</span>':'');}
 function cbRows(){var el=document.getElementById('cbrows');if(!el||!CB.data)return;var f=(CB.f||'').toLowerCase(),h='';
   (CB.data.cabs||[]).forEach(function(c){var B=c.bins.filter(function(b){return !f||(b.code+' '+b.item+' '+b.bin).toLowerCase().indexOf(f)>=0;});if(f&&!B.length)return;
     var lo=c.bins.filter(cbLow).length;
     h+='<div class="card" style="padding:0;overflow:hidden"><div class="row" style="padding:16px 20px"><div><b style="font-size:19px">'+e(c.name||c.code)+'</b><div class="mut">'+e(c.code)+(c.type?' &middot; '+e(c.type):'')+' &middot; '+c.bins.length+' item'+(c.bins.length===1?'':'s')+' &middot; '+(c.counted?'last counted '+dShort(c.counted):'not counted yet')+'</div></div><span class="sp"></span>'+(lo?'<span class="chip low">'+lo+' below par</span>':(c.counted?'<span class="chip ok">Stocked</span>':''))+'</div>';
+    /* Dec 11, 2026: picture of the cabinet (doors, center, shelves) from the bin codes; tap a spot for its numbers. A search shows the list. */
+    var ci=(CB.data.cabs||[]).indexOf(c);
+    h+='<div class="row" style="padding:0 20px 12px"><div class="seg" role="group" aria-label="How to show '+e(c.name||c.code)+'"><button class="'+(CB.view!=='list'&&!f?'on':'')+'" onclick="CB.view=\'pic\';CB.f=\'\';draw()">Picture</button><button class="'+(CB.view==='list'||f?'on':'')+'" onclick="CB.view=\'list\';cbRows()">List</button></div></div>';
+    if(CB.view!=='list'&&!f&&window.cabPicture){h+='<div style="padding:0 20px 18px">'+cabPicture(c.bins,{id:'pcab'+ci,tap:'cbPicTap'})+'<div id="cbd_pcab'+ci+'" class="mut" aria-live="polite" style="margin-top:10px;font-size:15px">Tap a spot to see its item, par and last count.</div></div></div>';return;}
     h+='<div style="overflow-x:auto"><table><tr><th>Spot</th><th>Part #</th><th>Item</th><th>Unit</th><th class="r">Par</th><th class="r">Last count</th><th class="r">On order</th><th></th></tr>'+B.map(function(b){return '<tr><td class="mut" style="white-space:nowrap">'+e(b.bin)+'</td><td class="code">'+e(b.code)+'</td><td>'+e(b.item)+'</td><td class="mut">'+e(b.unit)+'</td><td class="r">'+nq(b.par)+'</td><td class="r"><b>'+nq(b.oh)+'</b></td><td class="r">'+(b.on?'<b>'+nq(b.on)+'</b>':'')+'</td><td>'+(b.on?'<span class="chip">On order</span>':cbLow(b)?'<span class="chip low">Below par</span>':b.oh==null?'<span class="chip unk">Not counted</span>':'<span class="chip ok">OK</span>')+'</td></tr>';}).join('')+'</table></div></div>';});
   el.innerHTML=h||'<div class="card mut">Nothing matches.</div>';}
 

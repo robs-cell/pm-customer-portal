@@ -123,20 +123,24 @@ async function newRequest(env, u, b, activity) {
   const pLink = photo ? await photoLink(env, id) : '';
 
   // who gets it
-  const sm = kind === 'ask' ? await salesmanFor(env, u) : null;
-  const to = kind === 'ask' && sm && sm.email ? [sm.email] : (u.store_email ? [u.store_email] : []);
+  const sm = kind === 'ask' && !u.demo ? await salesmanFor(env, u) : null;
+  const to = u.demo ? (u.test_email ? [u.test_email] : []) : kind === 'ask' && sm && sm.email ? [sm.email] : (u.store_email ? [u.store_email] : []);
   const title = kind === 'problem' ? 'Delivery problem: ' + label + ' - ' + topic : 'Customer request: ' + label + ' - ' + topic;
   const note = [text, ref ? 'Order: ' + ref : '', 'From: ' + by + ' at ' + label + ' (customer portal)', pLink ? 'Photo: ' + pLink : '', 'The shop sees this task\'s status and your latest comment in their portal.'].filter(Boolean).join('\n');
   const taskId = 'tcp' + id + Date.now().toString(36);
   const task = { id: taskId, type: kind === 'problem' ? 'Delivery problem' : 'Customer request', title, shopName: u.cab_shop || u.shop_name, store: u.store || 'Doraville', assignee: sm ? sm.id : '', status: 'open', note, due: at.slice(0, 10), createdAt: Date.now(), createdBy: label + ' (portal)', portal: { request: id, shop: u.shop_id, kind } };
   let taskErr = '';
-  try { await putTask(env, taskId, task); } catch (e) { taskErr = String(e.message || e); }
+  if (u.demo) taskErr = 'test shop: no task'; else try { await putTask(env, taskId, task); } catch (e) { taskErr = String(e.message || e); }
 
-  const subject = (kind === 'problem' ? 'DELIVERY PROBLEM' : 'CUSTOMER REQUEST') + ' - ' + label + ' - ' + topic;
+  const subject = (u.demo ? 'TEST - ' : '') + (kind === 'problem' ? 'DELIVERY PROBLEM' : 'CUSTOMER REQUEST') + ' - ' + label + ' - ' + topic;
   const mailText = subject + '\n\n' + text + '\n\n' + (ref ? 'Order: ' + ref + '\n' : '') + 'From: ' + by + ' at ' + label + '\nSent: ' + fmtWhen(at) + ' through the customer portal\n' + (kind === 'ask' && !sm ? '\nNo salesman is set for this shop in the portal admin, so this came to the store.\n' : '') + (pLink ? '\nPhoto attached.\n' : '') + '\nIt is in Tasks in the Paint Masters app: ' + APP_TASKS_URL + '\nThe shop sees the task status and your latest comment in their portal.';
   const html = '<div style="font-family:Arial,sans-serif;color:#111418;max-width:620px"><div style="background:#111418;color:#fff;padding:14px 18px;font-size:18px;font-weight:700">' + esc(kind === 'problem' ? 'Delivery problem' : 'Customer request') + ' - ' + esc(label) + '</div><div style="height:5px;background:' + (kind === 'problem' ? '#B3261E' : '#1A6FD1') + '"></div><div style="padding:14px 18px"><p style="margin:0 0 10px"><b>' + esc(topic) + '</b>' + (ref ? ' &middot; ' + esc(ref) : '') + '</p><div style="white-space:pre-wrap;font-size:15px;border-left:4px solid #D9E2EE;padding:6px 12px">' + esc(text) + '</div><p style="color:#4A5B70;font-size:14px">From ' + esc(by) + ' at ' + esc(label) + ' &middot; ' + esc(fmtWhen(at)) + (pLink ? ' &middot; photo attached' : '') + '</p>' + (kind === 'ask' && !sm ? '<p style="color:#7A4B00;font-size:14px">No salesman is set for this shop in the portal admin, so this came to the store.</p>' : '') + '<p style="font-size:14px">It is in <a href="' + APP_TASKS_URL + '">Tasks in the Paint Masters app</a>. The shop sees the task status and your latest comment in their portal.</p></div></div>';
   let err = '';
-  try { err = await sendMail(env, to, subject, mailText, html, photo); } catch (e) { err = 'Email failed: ' + String(e.message || e); }
+  if (u.demo && !to.length) err = 'no test email'; else try { err = await sendMail(env, to, subject, (u.demo ? 'TEST from the Paint Masters Test Shop. No task was made and nothing went to a store.\n\n' : '') + mailText, html, photo); } catch (e) { err = 'Email failed: ' + String(e.message || e); }
+  if (u.demo) {
+    await env.DB.prepare('UPDATE cp_requests SET sent_to = ?, emailed = ? WHERE id = ?').bind(u.test_email || 'nobody (test)', err ? 'TEST, not emailed: ' + err : 'TEST, emailed', id).run();
+    return J({ ok: true, id, to: u.test_email ? u.test_email + ' (test)' : 'nobody (test shop)', saved: true, warn: err === 'no test email' ? 'Test request saved. Type your email in the yellow test bar to get a copy next time.' : (err ? 'Test request saved, but the test email failed.' : '') });
+  }
   await env.DB.prepare('UPDATE cp_requests SET task_id = ?, sent_to = ?, emailed = ? WHERE id = ?').bind(taskErr ? '' : taskId, kind === 'ask' && sm ? sm.name : 'Paint Masters ' + (u.store || ''), err ? 'ERROR: ' + err : 'sent ' + now(), id).run();
   await activity(env, u.shop_id, by, kind === 'problem' ? 'problem' : 'ask', (kind === 'problem' ? 'Reported a delivery problem' : 'Asked the salesman') + ': ' + topic + (ref ? ' (' + ref + ')' : '') + (err ? ' - ' + err : ''));
   return J({ ok: true, id, to: kind === 'ask' && sm ? sm.name : 'Paint Masters ' + (u.store || ''), saved: !taskErr || !err, warn: err && taskErr ? 'We saved your request but could not notify Paint Masters automatically. Please call the store.' : '' });

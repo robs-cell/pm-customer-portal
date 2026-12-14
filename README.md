@@ -51,3 +51,11 @@ Server: `src/billables.js`, invoice PDF: `src/billpdf.js`, browser: `public/port
 - Tables: `cp_bill_jobs`, `cp_bill_photos`, `cp_bill_prices`; shop columns `bill_enabled`, `bill_head`, `bill_tax`; job column `owner` (customer name, Dec 14). Invoice file: `/bill/<id>.pdf`.
 - Dec 14, 2026: invoice PDF laid out like the Paint Masters customer invoice (shop name top left, MATERIALS INVOICE top right, Bill To / Customer-Vehicle, ruled header row with Supplier: Paint Masters, ruled item table grouped Adhesives / Seam sealers / Corrosion protection / Foams and NVH, totals bottom right, "1 of N"). No logos: modeled on DJ's paint invoice, where Paint Masters shows only as Supplier.
 - Dec 14, 2026: shop markup over list (Rob). Shop setting "Markup over list %" (cp_shops.bill_markup, 0 = list, cap 100) under Invoice heading, tax & markup; per-job override on the invoice step (cp_bill_jobs.markup_pct, saved with the job, so later shop changes don't touch sent invoices). Line price stays the list price; billed unit = list x (1 + markup), rounded to the cent. PDF column says "List Price" and the note says manufacturer list only at 0%; above 0 it says "Price" and the list wording is dropped. Admin shows each shop's markup and +% on its jobs.
+
+## Test customer + test mode (Dec 14, 2026)
+
+For salesmen to practice and demo before rolling the portal out. `src/demo.js`.
+- /admin > "+ Set up the test customer" makes **Paint Masters Test Shop** (id `pm-test-shop`, `cp_shops.demo = 1`) with every part on and sample data: 24 stock room items (7 below min), 2 past orders, 40 RO items + 3 techs + 2 ROs, 2 Billables jobs, sample Deliveries / Backorders / Cabinets.
+- Rob adds one shared login in /admin (Can order + Manager) for the salesmen.
+- Test mode: yellow TEST MODE bar on every page with "Test emails go to" (kept in that browser, sent as `x-test-email`). Orders, problem reports and salesman requests email ONLY that address, subject starts "TEST -". No store email, no employee-app task, no delivery-board link, and the shop is left out of `/api/staff/feed`.
+- "Reset test shop" (bar, and /admin) wipes the shop's data and reseeds. Only works on a demo shop.

@@ -6,6 +6,7 @@ import { orderPdf } from './pdf.js';
 import { ATHENS_ITEMS } from './athens.js';
 import { HELP_DDL, HELP_ALTERS, helpApi, requestPhoto, adminRequests, checklistNames, salesPeople, welcomePage } from './help.js';
 import { BILL_DDL, BILL_ALTERS, billApi, billFile, adminBill, billTypes, saveBillTypes, typesToText, savePrices, priceInfo } from './billables.js';
+import { DEMO_ALTERS, testEmail, resetDemo, setupDemo, demoDeliveries, demoBackorders, demoCabinets, DEMO_NAME } from './demo.js';
 import { MORE_DDL, MORE_ALTERS, catalogJs, moreApi, hasCabinets, cabShopNames, classLinks, saveClassLinks, linksToLines } from './more.js';
 
 const AM = 'https://api.agentmail.to/v0', FROM_INBOX = 'pmrequests@agentmail.to';
@@ -41,7 +42,7 @@ let READY = false;
 async function ensure(env) {
   if (READY) return;
   await env.DB.batch(DDL.concat(MORE_DDL, HELP_DDL, BILL_DDL).map((q) => env.DB.prepare(q)));
-  for (const q of ALTERS.concat(MORE_ALTERS, HELP_ALTERS, BILL_ALTERS)) { try { await env.DB.prepare(q).run(); } catch (e) { /* column already there */ } }
+  for (const q of ALTERS.concat(MORE_ALTERS, HELP_ALTERS, BILL_ALTERS, DEMO_ALTERS)) { try { await env.DB.prepare(q).run(); } catch (e) { /* column already there */ } }
   await seedAthens(env);
   READY = true;
 }
@@ -98,7 +99,7 @@ async function viewFrom(req, env) {
   if (!sameStr(sig, await hmac(await secret(env), 'view.' + shop + '.' + exp + '.' + who))) return null;
   const s = await env.DB.prepare('SELECT * FROM cp_shops WHERE id = ? AND active = 1').bind(shop).first();
   if (!s) return null;
-  return { id: 'staff-view', view_only: true, viewer: who || 'Paint Masters', shop_id: s.id, login: 'Paint Masters view', name: who || 'Paint Masters', can_order: 0, is_manager: 0, shop_name: s.name, dept: s.dept, store: s.store, store_email: s.store_email, bill_to: s.bill_to, ship_to: s.ship_to, accounts: s.accounts, shop_active: 1, ro_enabled: s.ro_enabled, show_prices: s.show_prices, stock_enabled: s.stock_enabled, logo: s.logo, cab_shop: s.cab_shop, bo_names: s.bo_names, salesman: s.salesman, bill_enabled: s.bill_enabled, bill_head: s.bill_head, bill_tax: s.bill_tax, bill_markup: s.bill_markup };
+  return { id: 'staff-view', view_only: true, viewer: who || 'Paint Masters', shop_id: s.id, login: 'Paint Masters view', name: who || 'Paint Masters', can_order: 0, is_manager: 0, shop_name: s.name, dept: s.dept, store: s.store, store_email: s.store_email, bill_to: s.bill_to, ship_to: s.ship_to, accounts: s.accounts, shop_active: 1, ro_enabled: s.ro_enabled, show_prices: s.show_prices, stock_enabled: s.stock_enabled, logo: s.logo, cab_shop: s.cab_shop, bo_names: s.bo_names, salesman: s.salesman, bill_enabled: s.bill_enabled, bill_head: s.bill_head, bill_tax: s.bill_tax, bill_markup: s.bill_markup, demo: s.demo };
 }
 async function userFrom(req, env) {
   const v = await viewFrom(req, env); if (v) return v;
@@ -106,7 +107,7 @@ async function userFrom(req, env) {
   const [uid, exp, sig] = c.split('.');
   if (!uid || !exp || !sig || Date.now() > +exp) return null;
   if (!sameStr(sig, await hmac(await secret(env), 'u.' + uid + '.' + exp))) return null;
-  const u = await env.DB.prepare('SELECT u.id, u.shop_id, u.login, u.name, u.can_order, u.is_manager, s.name shop_name, s.dept, s.store, s.store_email, s.bill_to, s.ship_to, s.accounts, s.active shop_active, s.ro_enabled, s.show_prices, s.stock_enabled, s.logo, s.cab_shop, s.bo_names, s.salesman, s.bill_enabled, s.bill_head, s.bill_tax, s.bill_markup FROM cp_users u JOIN cp_shops s ON s.id = u.shop_id WHERE u.id = ? AND u.active = 1').bind(uid).first();
+  const u = await env.DB.prepare('SELECT u.id, u.shop_id, u.login, u.name, u.can_order, u.is_manager, s.name shop_name, s.dept, s.store, s.store_email, s.bill_to, s.ship_to, s.accounts, s.active shop_active, s.ro_enabled, s.show_prices, s.stock_enabled, s.logo, s.cab_shop, s.bo_names, s.salesman, s.bill_enabled, s.bill_head, s.bill_tax, s.bill_markup, s.demo FROM cp_users u JOIN cp_shops s ON s.id = u.shop_id WHERE u.id = ? AND u.active = 1').bind(uid).first();
   return u && u.shop_active ? u : null;
 }
 async function isAdmin(req, env) {
@@ -137,17 +138,18 @@ async function buildFiles(env, o, shop) {
   return { xlsx, pdf, xname: base + '_Comcept.xlsx', pname: base + '.pdf', lines, po };
 }
 
-async function emailOrder(env, o, shop) {
+async function emailOrder(env, o, shop, test) {
+  if (test !== undefined) { if (!test) return 'no test email'; shop = { ...shop, store_email: test }; }
   if (!shop.store_email) return 'No store email set for this shop';
   if (!env.AGENTMAIL_KEY) return 'Email is not set up yet (AGENTMAIL_KEY)';
   const f = await buildFiles(env, o, shop);
-  const subject = 'CUSTOMER PORTAL ORDER WEB-' + o.id + ' - ' + shopLabel(shop) + (o.po ? ' - PO ' + o.po : '');
-  const text = 'New order from ' + shopLabel(shop) + ' through the customer portal.\n\nOrder: WEB-' + o.id + '\nOrdered by: ' + (o.by_name || '') + '\nPO: ' + (o.po || '(none)') + '\nWhen: ' + fmtWhen(o.at) + '\n' + (o.note ? 'Note: ' + o.note + '\n' : '') +
+  const subject = (test ? 'TEST - ' : '') + 'CUSTOMER PORTAL ORDER WEB-' + o.id + ' - ' + shopLabel(shop) + (o.po ? ' - PO ' + o.po : '');
+  const text = (test ? 'TEST ORDER from the Paint Masters Test Shop. Nothing was sent to a store.\n\n' : '') + 'New order from ' + shopLabel(shop) + ' through the customer portal.\n\nOrder: WEB-' + o.id + '\nOrdered by: ' + (o.by_name || '') + '\nPO: ' + (o.po || '(none)') + '\nWhen: ' + fmtWhen(o.at) + '\n' + (o.note ? 'Note: ' + o.note + '\n' : '') +
     (shop.bill_to ? '' : '\nBill-to account is not set for this shop - fill it in before importing.\n') +
     '\n' + f.lines.map((l) => l.qty + ' x ' + l.code + ' ' + (l.uom || '') + ' - ' + (l.descr || '')).join('\n') + '\n\nAttached: the order PDF and the Comcept work order file (' + f.xname + ').';
   const rowsHtml = f.lines.map((l, i) => '<tr style="background:' + (i % 2 ? '#F6F8FC' : '#fff') + '"><td style="padding:6px 10px;font-weight:700">' + esc(l.code) + '</td><td style="padding:6px 10px">' + esc(l.descr) + '</td><td style="padding:6px 10px">' + esc(l.uom) + '</td><td style="padding:6px 10px;text-align:right;font-weight:700">' + esc(l.qty) + '</td></tr>').join('');
   const html = '<div style="font-family:Arial,sans-serif;color:#111418"><div style="background:#111418;color:#fff;padding:14px 18px;font-size:18px;font-weight:700">Paint Masters - Customer Portal Order WEB-' + o.id + '</div><div style="height:5px;background:linear-gradient(90deg,#1A6FD1,#12733A)"></div>' +
-    '<p style="margin:14px 0"><b>' + esc(shopLabel(shop)) + '</b><br>Ordered by ' + esc(o.by_name) + ' - ' + esc(fmtWhen(o.at)) + '<br>PO: ' + esc(o.po || '(none)') + (o.note ? '<br>Note: ' + esc(o.note) : '') + '</p>' +
+    (test ? '<p style="background:#F2A900;color:#111418;font-weight:700;padding:8px 12px">TEST ORDER from the Paint Masters Test Shop. Nothing was sent to a store.</p>' : '') + '<p style="margin:14px 0"><b>' + esc(shopLabel(shop)) + '</b><br>Ordered by ' + esc(o.by_name) + ' - ' + esc(fmtWhen(o.at)) + '<br>PO: ' + esc(o.po || '(none)') + (o.note ? '<br>Note: ' + esc(o.note) : '') + '</p>' +
     (shop.bill_to ? '' : '<p style="color:#8C1D12;font-weight:700">Bill-to account is not set for this shop - fill it in before importing.</p>') +
     '<table style="border-collapse:collapse;border:1px solid #D9E2EE"><tr style="background:#E6EEF9;color:#14509A"><th style="padding:6px 10px;text-align:left">Item code</th><th style="padding:6px 10px;text-align:left">Description</th><th style="padding:6px 10px;text-align:left">UOM</th><th style="padding:6px 10px;text-align:right">Qty</th></tr>' + rowsHtml + '</table>' +
     '<p style="color:#4A5B70;font-size:13px">Attached: the order PDF and the Comcept work order file.</p></div>';
@@ -232,6 +234,13 @@ async function deliveriesFor(env, shop, shopId) {
 // ---------- customer API ----------
 async function customerApi(req, env, u, url) {
   const p = url.pathname;
+  if (u.demo) {
+    u.test_email = testEmail(req);
+    if (p === '/api/deliveries') return J(await demoDeliveries(env, u));
+    if (p === '/api/cabinets') return J(demoCabinets());
+    if (p === '/api/backorders') return J(demoBackorders());
+    if (p === '/api/demo/reset' && req.method === 'POST') { if (u.view_only) return J({ error: 'View only' }, 403); return J(await resetDemo(env, u.shop_id)); }
+  }
   if (p === '/api/deliveries') return J(await deliveriesFor(env, u, u.shop_id));
   if (p === '/api/cabinets' || p === '/api/classes' || p.startsWith('/api/pa')) return moreApi(req, env, u, url, activity);
   if (p === '/api/bill' || p.startsWith('/api/bill/')) return billApi(req, env, u, url, activity);
@@ -286,7 +295,12 @@ async function customerApi(req, env, u, url) {
     const o = { id, at, by_name: by, po, note, lines: JSON.stringify(lines) };
     const shop = { name: u.shop_name, dept: u.dept, store: u.store, store_email: u.store_email, bill_to: u.bill_to, ship_to: u.ship_to };
     let err = '';
-    try { err = await emailOrder(env, o, shop); } catch (e) { err = 'Email failed: ' + String(e.message || e); }
+    try { err = await emailOrder(env, o, shop, u.demo ? u.test_email : undefined); } catch (e) { err = 'Email failed: ' + String(e.message || e); }
+    if (u.demo) {
+      await env.DB.prepare('UPDATE cp_orders SET emailed = ? WHERE id = ?').bind(err ? 'TEST, not emailed: ' + err : 'TEST, emailed to ' + u.test_email, id).run();
+      await activity(env, u.shop_id, by, 'order', 'TEST order WEB-' + id + ' (' + lines.length + ' line' + (lines.length === 1 ? '' : 's') + ')');
+      return J({ ok: true, id, emailed: !err, emailError: err === 'no test email' ? 'Test order saved. Type your email in the yellow test bar to get a copy of the test email next time.' : (err ? 'Test order saved, but the test email failed (' + err + ').' : '') });
+    }
     await env.DB.prepare('UPDATE cp_orders SET emailed = ? WHERE id = ?').bind(err ? 'ERROR: ' + err : 'sent ' + now(), id).run();
     await activity(env, u.shop_id, by, 'order', 'Sent order WEB-' + id + ' (' + lines.length + ' line' + (lines.length === 1 ? '' : 's') + ')' + (err ? ' - ' + err : ''));
     return J({ ok: true, id, emailed: !err, emailError: err ? 'Your order was saved. Paint Masters was not emailed automatically (' + err + '), so please call the store.' : '' });
@@ -407,6 +421,8 @@ function parseItems(text) {
 async function adminApi(req, env, url) {
   const p = url.pathname;
   const body = req.method === 'POST' ? await req.json().catch(() => ({})) : {};
+  if (p === '/admin/api/demo/setup' && req.method === 'POST') { const r = await setupDemo(env); return J(r, r.error ? 400 : 200); }
+  if (p === '/admin/api/demo/reset' && req.method === 'POST') { const r = await resetDemo(env, String(body.shop_id || '')); return J(r, r.error ? 400 : 200); }
   if (p === '/admin/api/state') {
     const shops = (await env.DB.prepare("SELECT s.*, (SELECT COUNT(*) FROM cp_items i WHERE i.shop_id = s.id AND i.active = 1) items, (SELECT COUNT(*) FROM cp_items i WHERE i.shop_id = s.id AND i.active = 1 AND i.onhand IS NOT NULL AND i.min IS NOT NULL AND i.onhand < i.min) low, (SELECT COUNT(*) FROM cp_orders o WHERE o.shop_id = s.id AND o.status NOT IN ('Delivered','Canceled')) open FROM cp_shops s ORDER BY s.name, s.dept").all()).results;
     const act = (await env.DB.prepare('SELECT a.*, s.name shop_name, s.dept FROM cp_activity a LEFT JOIN cp_shops s ON s.id = a.shop_id ORDER BY a.id DESC LIMIT 60').all()).results;
@@ -601,13 +617,16 @@ function loginPage(err) {
     '<p class="mut" style="margin:16px 0 0">Trouble signing in? Call your Paint Masters store.</p></form></body></html>';
 }
 
+const DEMO_BAR = '<div id="demobar" style="background:#F2A900;color:#111418;padding:10px 24px;display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;justify-content:center;font-size:15px"><b style="font-weight:900">TEST MODE</b><span>This is the Paint Masters Test Shop. Nothing here is real, and nothing goes to a store.</span>' +
+  '<label style="display:flex;gap:8px;align-items:center">Test emails go to <input id="tmail" type="email" placeholder="your email" style="padding:6px 10px;border-radius:8px;border:1px solid #111418;font-size:15px;width:230px" onchange="ls(\'cptestmail\',this.value.trim())"></label>' +
+  '<button class="btn sm" style="background:#111418" onclick="demoReset()">Reset test shop</button></div>';
 function appPage(u) {
   const stock = u.stock_enabled !== 0, ro = !!u.ro_enabled;
   const tabs = (ro ? '<button data-t="ro">RO materials</button><button data-t="rohist">RO history</button>' + (u.is_manager ? '<button data-t="setup">Techs &amp; items</button>' : '') : '') +
     (stock ? '<button data-t="stock">Stock room</button><button data-t="count">Count</button><button data-t="order">Order</button><button data-t="hist">History</button>' : '') + '<button data-t="deliv">Deliveries</button>' +
     (u.has_cabs ? '<button data-t="cab">Cabinets</button>' : '') + (u.bill_enabled ? '<button data-t="bill">Billables</button>' : '') + '<button data-t="bo">Backorders</button><button data-t="pa">Painter&#39;s Ally</button><button data-t="cls">Classes</button><button data-t="help">Help</button>';
   return HEAD('Customer Portal - ' + u.shop_name) + HEADER(esc(u.shop_name) + (u.dept ? ' &middot; ' + esc(u.dept) : '') + ' &middot; Serviced by Paint Masters ' + esc(u.store || ''), '<span class="sub">' + esc(u.login) + (u.is_manager ? ' (manager)' : '') + '</span><a href="/logout">Sign out</a>', u.logo || '') +
-    (u.view_only ? '<div style="background:#F2A900;color:#111418;font-weight:900;padding:10px 24px;text-align:center">Paint Masters view of ' + esc(u.shop_name) + (u.dept ? ' ' + esc(u.dept) : '') + ' &middot; view only, nothing you tap is saved &middot; <a href="/logout" style="color:#111418">Close this view</a></div>' : '') + '<nav class="tabs">' + tabs + '</nav><main id="m">Loading...</main><script src="/pa-catalog.js"></script><script src="/cabpic.js?v=20261211a"></script><script src="/portal-more.js?v=20261211a"></script><script src="/portal-help.js?v=20261208a"></script><script src="/portal-bill.js?v=20261214b"></script><script>var FIRST_TAB=' + JSON.stringify(ro ? 'ro' : stock ? 'stock' : 'deliv') + ';' + APP_JS + '</script></body></html>';
+    (u.view_only ? '<div style="background:#F2A900;color:#111418;font-weight:900;padding:10px 24px;text-align:center">Paint Masters view of ' + esc(u.shop_name) + (u.dept ? ' ' + esc(u.dept) : '') + ' &middot; view only, nothing you tap is saved &middot; <a href="/logout" style="color:#111418">Close this view</a></div>' : '') + (u.demo && !u.view_only ? DEMO_BAR : '') + '<nav class="tabs">' + tabs + '</nav><main id="m">Loading...</main><script src="/pa-catalog.js"></script><script src="/cabpic.js?v=20261211a"></script><script src="/portal-more.js?v=20261211a"></script><script src="/portal-help.js?v=20261208a"></script><script src="/portal-bill.js?v=20261214b"></script><script>var DEMO=' + (u.demo ? 1 : 0) + ',FIRST_TAB=' + JSON.stringify(ro ? 'ro' : stock ? 'stock' : 'deliv') + ';' + APP_JS + '</script></body></html>';
 }
 
 const APP_JS = String.raw`
@@ -619,7 +638,9 @@ function q(n){return n==null?'':(Math.round(n*100)/100);}
 function stat(i){if(i.onhand==null)return '<span class="chip unk">Not counted</span>';if(i.min!=null&&i.onhand<i.min)return '<span class="chip low">Below min</span>';return '<span class="chip ok">OK</span>';}
 function need(i){if(i.onhand==null||i.min==null||i.onhand>=i.min)return 0;var top=i.max!=null?i.max:i.min;return Math.max(0,Math.ceil(top-i.onhand));}
 function load(){return fetch('/api/me',{cache:'no-store'}).then(function(r){if(r.status===401){location.href='/';return null;}return r.json();}).then(function(j){if(j){D=j;draw();}});}
-function post(url,body){return fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}).then(function(r){return r.json();});}
+function post(url,body){var hd={'content-type':'application/json'};if(window.DEMO&&ls('cptestmail'))hd['x-test-email']=ls('cptestmail');return fetch(url,{method:'POST',headers:hd,body:JSON.stringify(body)}).then(function(r){return r.json();});}
+function demoReset(){if(window.confirm&&!confirm('Put the test shop back to its sample data? Everything done in the test shop is cleared.'))return;post('/api/demo/reset',{}).then(function(j){if(j.error){alert(j.error);return;}location.reload();});}
+if(window.DEMO){var tm=document.getElementById('tmail');if(tm)tm.value=ls('cptestmail');}
 function byBin(list,fn){var h='',last=null;list.forEach(function(i){var b=i.bin||'No bin';if(b!==last){h+='<tr class="bin"><td colspan="9">'+e(b)+'</td></tr>';last=b;}h+=fn(i);});return h;}
 function draw(){if(!D)return;document.querySelectorAll('nav.tabs button').forEach(function(b){b.className=b.getAttribute('data-t')===TAB?'on':'';});var m=document.getElementById('m');m.innerHTML=({stock:vStock,count:vCount,order:vOrder,hist:vHist,ro:vRO,rohist:vROHist,setup:vSetup,deliv:vDeliv,cab:vCabs,pa:vPA,cls:vClasses,bo:vBO,help:vHelp,bill:vBill})[TAB]();if(TAB==='order')drawPick();if(TAB==='ro')drawROrows();if(window.moreAfter)moreAfter(TAB);}
 function vStock(){var it=D.items,low=it.filter(function(i){return need(i)>0;}).length,unc=it.filter(function(i){return i.onhand==null;}).length,last=it.reduce(function(a,i){return i.counted_at&&i.counted_at>a?i.counted_at:a;},'');
@@ -761,14 +782,14 @@ function say(j,ok){MSG=j.error?'<div class="msg err">'+e(j.error)+'</div>':'<div
 function load(){return get('/admin/api/state').then(function(j){S=j;if(CUR)return get('/admin/api/shop?id='+encodeURIComponent(CUR)).then(function(k){SD=k.ok?k:null;draw();});SD=null;draw();});}
 function draw(){var m=document.getElementById('m');var h='';
   if(!S.mailReady)h+='<div class="msg warn">Order emails are off until the AGENTMAIL_KEY secret is added in Cloudflare. Orders are still saved here.</div>';
-  h+='<div class="grid2"><div><div class="card"><span class="lbl">Shops</span><div style="margin-top:10px">'+S.shops.map(function(s){return '<button class="shopbtn'+(s.id===CUR?' on':'')+'" onclick="CUR=\''+e(s.id)+'\';load()"><b>'+e(s.name)+(s.dept?' &middot; '+e(s.dept):'')+'</b><span class="mut">'+e(s.store||'')+' &middot; '+s.items+' items'+(s.low?' &middot; '+s.low+' low':'')+(s.open?' &middot; '+s.open+' open order'+(s.open>1?'s':''):'')+(s.active?'':' &middot; OFF')+'</span></button>';}).join('')+'<button class="shopbtn'+(CUR==='new'?' on':'')+'" onclick="CUR=\'new\';SD=null;draw()"><b>+ Add a shop</b></button></div></div>';
+  h+='<div class="grid2"><div><div class="card"><span class="lbl">Shops</span><div style="margin-top:10px">'+S.shops.map(function(s){return '<button class="shopbtn'+(s.id===CUR?' on':'')+'" onclick="CUR=\''+e(s.id)+'\';load()"><b>'+e(s.name)+(s.dept?' &middot; '+e(s.dept):'')+'</b><span class="mut">'+e(s.store||'')+' &middot; '+s.items+' items'+(s.low?' &middot; '+s.low+' low':'')+(s.open?' &middot; '+s.open+' open order'+(s.open>1?'s':''):'')+(s.active?'':' &middot; OFF')+(s.demo?' &middot; <b style="color:#8A5A00">TEST</b>':'')+'</span></button>';}).join('')+'<button class="shopbtn'+(CUR==='new'?' on':'')+'" onclick="CUR=\'new\';SD=null;draw()"><b>+ Add a shop</b></button>'+(S.shops.some(function(s){return s.demo;})?'':'<button class="shopbtn" onclick="post(\'/admin/api/demo/setup\',{}).then(function(j){say(j,\'Test customer set up. Add a login for the salesmen below.\');if(j.id)CUR=j.id;load();})"><b>+ Set up the test customer</b><span class="mut">A pretend shop in test mode for salesmen to practice on</span></button>')+'</div></div>';
   h+='<div class="card feed"><span class="lbl">Activity, all shops</span>'+S.activity.slice(0,25).map(function(a){return '<div><b>'+e(a.shop_name||'')+(a.dept?' &middot; '+e(a.dept):'')+'</b><br>'+e(a.text)+'<br><span class="mut">'+when(a.at)+(a.who?' &middot; '+e(a.who):'')+'</span></div>';}).join('')+'</div><div class="card"><span class="lbl">Classes tab links, all shops</span><p class="mut" style="margin:6px 0">One per line: Title | https://link | short note. Save it empty to go back to the starter list.</p><textarea id="clt" rows="7" style="width:100%;font-size:13px">'+e(S.classes||'')+'</textarea><button class="btn sm" style="margin-top:8px" onclick="post(\'/admin/api/classes\',{text:document.getElementById(\'clt\').value}).then(function(j){say(j,\'Class links saved\');load();})">Save links</button></div>'+billAdmin()+'</div><div>'+MSG;MSG='';
   if(CUR==='new')h+=shopForm({});else if(SD)h+=shopView();else h+='<div class="card mut">Pick a shop on the left, or add one.</div>';
   m.innerHTML=h+'</div></div>';}
 function billAdmin(){var bp=S.billPrices||{};return '<div class="card"><span class="lbl">Billables repair types, all shops</span><p class="mut" style="margin:6px 0">Billables is off for every shop until you tick Billables in that shop\'s settings. Start a repair type with # and its name. Then one product per line: code | qty | reason on the invoice. Add | off for a product that starts unticked. Save it empty to go back to the starter list.</p><textarea id="blty" rows="10" style="width:100%;font-size:13px">'+e(S.billTypes||'')+'</textarea><button class="btn sm" style="margin-top:8px" onclick="post(\'/admin/api/bill-types\',{text:document.getElementById(\'blty\').value}).then(function(j){say(j,\'Repair types saved\');load();})">Save repair types</button><p class="mut" style="margin:14px 0 6px"><b>List prices:</b> '+(bp.base||0)+' items from the '+e(bp.src||'3M list')+', plus '+(bp.extra||0)+' you added. To add or fix prices, paste from Excel: Item code, Description, UOM, List price.</p><textarea id="blpr" rows="3" style="width:100%;font-size:13px" placeholder="AX 12345&#9;Description&#9;EA&#9;45.10"></textarea><button class="btn sm line" style="margin-top:8px" onclick="post(\'/admin/api/bill-prices\',{text:document.getElementById(\'blpr\').value}).then(function(j){say(j,\'Loaded \'+j.n+\' list prices\');load();})">Add list prices</button></div>';}
 function shopForm(s){var st=['Doraville','Conyers','Decatur','Albany'];return '<div class="card"><span class="lbl">'+(s.id?'Shop settings':'Add a shop')+'</span><div class="row" style="margin-top:10px"><div><span class="lbl">Shop name</span><br><input id="sn" value="'+e(s.name)+'" placeholder="Jim Ellis"></div><div><span class="lbl">Department</span><br><input id="sd" value="'+e(s.dept)+'" placeholder="Parts"></div><div><span class="lbl">Servicing store</span><br><select id="ss">'+st.map(function(x){return '<option'+(x===(s.store||'Doraville')?' selected':'')+'>'+x+'</option>';}).join('')+'</select></div></div><div class="row" style="margin-top:10px"><div><span class="lbl">Orders go to (store email)</span><br><input id="se" size="30" value="'+e(s.store_email)+'" placeholder="orders@paintmastersga.com"></div><div><span class="lbl">Comcept bill-to #</span><br><input id="sb" value="'+e(s.bill_to)+'"></div><div><span class="lbl">Comcept ship-to #</span><br><input id="sh" value="'+e(s.ship_to)+'" placeholder="same as bill-to"></div><div><span class="lbl">More accounts for Deliveries</span><br><input id="sac" size="22" value="'+e(s.accounts||'')+'" placeholder="other Comcept #s, commas"></div>'+(s.id?'<label><input type="checkbox" id="sa" '+(s.active?'checked':'')+'> Active</label>':'')+'</div><div class="row" style="margin-top:10px"><label><input type="checkbox" id="sst" '+(s.stock_enabled!==0?'checked':'')+'> Stock room &amp; orders</label><label><input type="checkbox" id="sro" '+(s.ro_enabled?'checked':'')+'> Materials by RO</label><label><input type="checkbox" id="spr" '+(s.show_prices?'checked':'')+'> Show list prices to the shop</label><label title="Insurer invoices for materials not on the estimate. Off until you turn it on here."><input type="checkbox" id="sbl" '+(s.bill_enabled?'checked':'')+'> Billables</label><div><span class="lbl">Shop logo (path)</span><br><input id="slg" size="34" value="'+e(s.logo||'')+'" placeholder="/brand/shops/name.png"></div><div><span class="lbl">Cabinets tab shows</span><br><select id="scb"><option value="">Off (no Cabinets tab)</option>'+(S.cabShops||[]).map(function(x){return '<option'+(x===(s.cab_shop||'')?' selected':'')+'>'+e(x)+'</option>';}).join('')+'</select></div></div><div class="row" style="margin-top:10px"><div><span class="lbl">Backorder names (how this shop is written on the Backorder Checklist)</span><br><input id="sbo" size="46" list="bonames" value="'+e(s.bo_names||'')+'" placeholder="'+e(s.name||'Shop name')+' (commas between names; end with * to match the start)"><datalist id="bonames">'+((SD&&SD.boNames&&SD.boNames.names)||[]).map(function(x){return '<option value="'+e(x)+'">';}).join('')+'</datalist></div><div><span class="lbl">Salesman (Ask my salesman goes to)</span><br><select id="ssm"><option value="">'+(s.cab_shop?'From the cabinets':'None: goes to the store')+'</option>'+(S.salesPeople||[]).map(function(x){return '<option value="'+e(x.id)+'"'+(x.id===(s.salesman||'')?' selected':'')+'>'+e(x.name)+(x.hasEmail?'':' (no email)')+'</option>';}).join('')+'</select></div><span class="sp"></span><button class="btn" onclick="saveShop(\''+e(s.id||'')+'\')">Save</button></div></div>';}
 function saveShop(id){post('/admin/api/shop',{id:id||undefined,name:v('sn'),dept:v('sd'),store:v('ss'),store_email:v('se'),bill_to:v('sb'),ship_to:v('sh'),active:id?document.getElementById('sa').checked:true,stock_enabled:document.getElementById('sst').checked,ro_enabled:document.getElementById('sro').checked,show_prices:document.getElementById('spr').checked,logo:v('slg'),accounts:v('sac'),cab_shop:v('scb'),bo_names:v('sbo'),salesman:v('ssm'),bill_enabled:document.getElementById('sbl').checked}).then(function(j){say(j,'Saved');if(j.id)CUR=j.id;load();});}
-function shopView(){var s=SD.shop,h=shopForm(s);
+function shopView(){var s=SD.shop,h=(s.demo?'<div class="card" style="border:2px solid #F2A900"><span class="lbl">Test customer (test mode)</span><p class="mut" style="margin:6px 0">Everything is turned on with sample data. Orders, problem reports and salesman requests from this shop are emailed only to the email the person types in the yellow test bar, marked TEST. Nothing goes to a store, no task is made in the employee app, and this shop stays out of the employee app feed. Add one shared login below (tick Can order and Manager) and give it to the salesmen.</p><button class="btn sm line" onclick="if(!window.confirm||confirm(\'Put the test shop back to its sample data?\'))post(\'/admin/api/demo/reset\',{shop_id:\''+e(s.id)+'\'}).then(function(j){say(j,\'Test shop reset\');load();})">Reset test shop</button></div>':'')+shopForm(s);
   h+='<div class="card"><span class="lbl">Logins</span><table style="margin-top:8px"><tr><th>Login</th><th>Name</th><th>Can order</th><th>Manager</th><th>Active</th><th>Last sign-in</th><th>New password</th><th>Welcome sheet</th></tr>'+SD.users.map(function(u){return '<tr><td class="code">'+e(u.login)+'</td><td>'+e(u.name)+'</td><td><input type="checkbox" '+(u.can_order?'checked':'')+' onchange="post(\'/admin/api/user\',{id:\''+u.id+'\',can_order:this.checked}).then(load)"></td><td><input type="checkbox" '+(u.is_manager?'checked':'')+' onchange="post(\'/admin/api/user\',{id:\''+u.id+'\',is_manager:this.checked}).then(load)"></td><td><input type="checkbox" '+(u.active?'checked':'')+' onchange="post(\'/admin/api/user\',{id:\''+u.id+'\',active:this.checked}).then(load)"></td><td class="mut">'+when(u.last_login)+'</td><td><input id="pw-'+u.id+'" type="text" size="12" placeholder="new password"> <button class="btn sm dark" onclick="post(\'/admin/api/user\',{id:\''+u.id+'\',password:v(\'pw-'+u.id+'\')}).then(function(j){say(j,\'Password changed\');load();})">Set</button></td><td><a href="/admin/welcome?user='+u.id+'" target="_blank">Print</a></td></tr>';}).join('')+'</table>';
   h+='<div class="row" style="margin-top:12px"><input id="nl" placeholder="login, e.g. jimellis-parts"><input id="nn" placeholder="Department / name"><input id="np" placeholder="password (6+)"><label><input type="checkbox" id="no"> Can order</label><label><input type="checkbox" id="nm"> Manager</label><button class="btn sm" onclick="post(\'/admin/api/user\',{shop_id:\''+e(s.id)+'\',login:v(\'nl\'),name:v(\'nn\'),password:v(\'np\'),can_order:document.getElementById(\'no\').checked,is_manager:document.getElementById(\'nm\').checked}).then(function(j){say(j,\'Login added\');load();})">Add login</button></div></div>';
   if(s.ro_enabled)h+=roCard(s);
@@ -834,9 +855,9 @@ export default {
     if (p === '/api/staff/feed') {
       const k = req.headers.get('x-staff-key') || '';
       if (!env.STAFF_KEY || !sameStr(k, env.STAFF_KEY)) return J({ error: 'Not allowed' }, 401);
-      const orders = (await env.DB.prepare('SELECT o.id, o.at, o.by_name, o.po, o.status, o.status_at, o.lines, s.name shop, s.dept, s.store FROM cp_orders o JOIN cp_shops s ON s.id = o.shop_id ORDER BY o.id DESC LIMIT 50').all()).results.map((o) => ({ ...o, lines: JSON.parse(o.lines || '[]') }));
-      const act = (await env.DB.prepare('SELECT a.at, a.who, a.kind, a.text, s.name shop, s.dept, s.store FROM cp_activity a LEFT JOIN cp_shops s ON s.id = a.shop_id ORDER BY a.id DESC LIMIT 100').all()).results;
-      const ros = (await env.DB.prepare('SELECT r.id, r.ro, r.tech, r.ro_date, r.at, r.total, r.lines, s.name shop, s.dept, s.store FROM cp_ros r JOIN cp_shops s ON s.id = r.shop_id WHERE r.voided IS NULL ORDER BY r.id DESC LIMIT 100').all()).results.map((r) => ({ ...r, lines: JSON.parse(r.lines || '[]') }));
+      const orders = (await env.DB.prepare('SELECT o.id, o.at, o.by_name, o.po, o.status, o.status_at, o.lines, s.name shop, s.dept, s.store FROM cp_orders o JOIN cp_shops s ON s.id = o.shop_id WHERE IFNULL(s.demo, 0) = 0 ORDER BY o.id DESC LIMIT 50').all()).results.map((o) => ({ ...o, lines: JSON.parse(o.lines || '[]') }));
+      const act = (await env.DB.prepare('SELECT a.at, a.who, a.kind, a.text, s.name shop, s.dept, s.store FROM cp_activity a LEFT JOIN cp_shops s ON s.id = a.shop_id WHERE IFNULL(s.demo, 0) = 0 ORDER BY a.id DESC LIMIT 100').all()).results;
+      const ros = (await env.DB.prepare('SELECT r.id, r.ro, r.tech, r.ro_date, r.at, r.total, r.lines, s.name shop, s.dept, s.store FROM cp_ros r JOIN cp_shops s ON s.id = r.shop_id WHERE r.voided IS NULL AND IFNULL(s.demo, 0) = 0 ORDER BY r.id DESC LIMIT 100').all()).results.map((r) => ({ ...r, lines: JSON.parse(r.lines || '[]') }));
       return J({ ok: true, orders, activity: act, ros });
     }
 
@@ -889,7 +910,7 @@ export default {
       if (u.view_only && req.method !== 'GET') return J({ error: 'View only. You are looking at this shop as Paint Masters, so nothing can be changed here.' }, 403);
       try { return (await customerApi(req, env, u, url)) || J({ error: 'Not found' }, 404); } catch (e) { return J({ error: String(e.message || e) }, 500); }
     }
-    if (p === '/') { if (u) u.has_cabs = await hasCabinets(env, u).catch(() => false); return H(u ? appPage(u) : loginPage('')); }
+    if (p === '/') { if (u) u.has_cabs = u.demo ? true : await hasCabinets(env, u).catch(() => false); return H(u ? appPage(u) : loginPage('')); }
     return new Response('Not found', { status: 404 });
   },
 };

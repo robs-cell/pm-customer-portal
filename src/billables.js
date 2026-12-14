@@ -21,12 +21,17 @@ export const BILL_ALTERS = [
   'ALTER TABLE cp_shops ADD COLUMN bill_head TEXT',
   'ALTER TABLE cp_shops ADD COLUMN bill_tax REAL',
   'ALTER TABLE cp_bill_jobs ADD COLUMN owner TEXT',
+  'ALTER TABLE cp_shops ADD COLUMN bill_markup REAL',
+  'ALTER TABLE cp_bill_jobs ADD COLUMN markup_pct REAL',
 ];
 
 const J = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
 const now = () => new Date().toISOString();
 const r2 = (n) => Math.round((+n || 0) * 100) / 100;
 const normCode = (c) => String(c || '').trim().toUpperCase().replace(/\s+/g, ' ');
+const MARKUP_MAX = 100;
+// shop markup over list: 0 = list price. Unit price billed = list x (1 + markup%), rounded to the cent.
+export const unitAt = (list, pct) => r2((+list || 0) * (1 + (+pct || 0) / 100));
 const STATUSES = ['Draft', 'Sent', 'Paid', 'Partial', 'Denied'];
 const PHOTO_MAX = 8;
 
@@ -156,7 +161,7 @@ async function findItems(env, q) {
 
 // ---------- jobs ----------
 const invNo = (id) => 'B-' + String(id).padStart(4, '0');
-const jobOut = (j) => ({ id: j.id, number: invNo(j.id), ro: j.ro || '', vehicle: j.vehicle || '', owner: j.owner || '', vin: j.vin || '', insurer: j.insurer || '', claim: j.claim || '', adjuster: j.adjuster || '', types: JSON.parse(j.types || '[]'), lines: JSON.parse(j.lines || '[]'), tax_pct: j.tax_pct || 0, subtotal: j.subtotal || 0, total: j.total || 0, status: j.status || 'Draft', paid: j.paid || 0, ins_note: j.ins_note || '', created: j.created, created_by: j.created_by || '', invoiced_at: j.invoiced_at || '', status_at: j.status_at || '', photos: j.photos || 0 });
+const jobOut = (j) => ({ id: j.id, number: invNo(j.id), ro: j.ro || '', vehicle: j.vehicle || '', owner: j.owner || '', vin: j.vin || '', insurer: j.insurer || '', claim: j.claim || '', adjuster: j.adjuster || '', types: JSON.parse(j.types || '[]'), lines: JSON.parse(j.lines || '[]'), tax_pct: j.tax_pct || 0, markup_pct: j.markup_pct || 0, subtotal: j.subtotal || 0, total: j.total || 0, status: j.status || 'Draft', paid: j.paid || 0, ins_note: j.ins_note || '', created: j.created, created_by: j.created_by || '', invoiced_at: j.invoiced_at || '', status_at: j.status_at || '', photos: j.photos || 0 });
 async function jobsFor(env, shop, limit) {
   const since = new Date(Date.now() - 365 * 864e5).toISOString();
   return ((await env.DB.prepare("SELECT j.*, (SELECT COUNT(*) FROM cp_bill_photos p WHERE p.job_id = j.id) photos FROM cp_bill_jobs j WHERE j.shop_id = ? AND (j.status IN ('Draft','Sent','Partial') OR j.created >= ?) ORDER BY j.id DESC LIMIT ?").bind(shop, since, limit || 300).all()).results || []).map(jobOut);
@@ -167,7 +172,7 @@ async function state(env, u) {
   // send each template product with its list price, so the browser never needs the whole price list
   const prod = {};
   for (const t of types) for (const i of t.items) { const p = P.get(i.code); if (p) prod[i.code] = { descr: p.descr, uom: p.uom, price: p.price, part: p.part }; }
-  return { ok: true, types: types.map((t) => ({ name: t.name, items: t.items.filter((i) => prod[i.code]) })), prod, jobs: await jobsFor(env, u.shop_id), shop: { name: u.shop_name, head: u.bill_head || '', tax: u.bill_tax || 0, store: u.store || '' }, statuses: STATUSES, photoMax: PHOTO_MAX, src: BILL_SRC };
+  return { ok: true, types: types.map((t) => ({ name: t.name, items: t.items.filter((i) => prod[i.code]) })), prod, jobs: await jobsFor(env, u.shop_id), shop: { name: u.shop_name, head: u.bill_head || '', tax: u.bill_tax || 0, markup: u.bill_markup || 0, store: u.store || '' }, statuses: STATUSES, photoMax: PHOTO_MAX, src: BILL_SRC };
 }
 
 export async function billApi(req, env, u, url, activity) {
@@ -192,8 +197,9 @@ export async function billApi(req, env, u, url, activity) {
 
   if (p === '/api/bill/settings') {
     const tax = Math.max(0, Math.min(15, Math.round((parseFloat(b.tax) || 0) * 1000) / 1000));
-    await env.DB.prepare('UPDATE cp_shops SET bill_head = ?, bill_tax = ? WHERE id = ?').bind(String(b.head || '').split(/\r?\n/).map((l) => l.trim().slice(0, 80)).filter(Boolean).slice(0, 4).join('\n'), tax, u.shop_id).run();
-    await activity(env, u.shop_id, u.login, 'bill', 'Billables invoice heading or tax rate changed');
+    const mk = Math.max(0, Math.min(MARKUP_MAX, Math.round((parseFloat(b.markup) || 0) * 100) / 100));
+    await env.DB.prepare('UPDATE cp_shops SET bill_head = ?, bill_tax = ?, bill_markup = ? WHERE id = ?').bind(String(b.head || '').split(/\r?\n/).map((l) => l.trim().slice(0, 80)).filter(Boolean).slice(0, 4).join('\n'), tax, mk, u.shop_id).run();
+    await activity(env, u.shop_id, u.login, 'bill', 'Billables settings changed: tax ' + tax + '%, markup over list ' + mk + '%');
     return J({ ok: true });
   }
   if (p === '/api/bill/job') {
@@ -217,18 +223,19 @@ export async function billApi(req, env, u, url, activity) {
     const cust = lines.filter((l) => l.custom && !old[l.code]).map((l) => l.code);
     if (cust.length) { const ok = await inCatalog(env, cust); const bad = cust.filter((c) => !ok.has(c)); if (bad.length) return J({ error: 'Paint Masters does not sell: ' + bad.slice(0, 6).join(', ') + '. Only items in the Paint Masters catalog can go on an invoice.' }, 400); }
     const taxPct = b.tax_pct === undefined || b.tax_pct === '' ? (j ? j.tax_pct || 0 : u.bill_tax || 0) : Math.max(0, Math.min(15, parseFloat(b.tax_pct) || 0));
-    const subtotal = r2(lines.reduce((a, l) => a + l.qty * l.price, 0)), total = r2(subtotal + r2(subtotal * taxPct / 100));
+    const markup = b.markup_pct === undefined || b.markup_pct === '' ? (j ? j.markup_pct || 0 : u.bill_markup || 0) : Math.max(0, Math.min(MARKUP_MAX, Math.round((parseFloat(b.markup_pct) || 0) * 100) / 100));
+    const subtotal = r2(lines.reduce((a, l) => a + r2(l.qty * unitAt(l.price, markup)), 0)), total = r2(subtotal + r2(subtotal * taxPct / 100));
     const finish = !!b.finish;
     if (finish && !lines.length) return J({ error: 'Tick at least one material before you make the invoice.' }, 400);
-    const f = [ro, s('vehicle', 80), s('owner', 60), s('vin', 20).toUpperCase(), s('insurer', 80), s('claim', 40), s('adjuster', 120), JSON.stringify(types), JSON.stringify(lines), taxPct, subtotal, total];
+    const f = [ro, s('vehicle', 80), s('owner', 60), s('vin', 20).toUpperCase(), s('insurer', 80), s('claim', 40), s('adjuster', 120), JSON.stringify(types), JSON.stringify(lines), taxPct, markup, subtotal, total];
     const t = now(); let id;
     if (j) {
       id = j.id;
       const sent = finish && j.status === 'Draft';
-      await env.DB.prepare('UPDATE cp_bill_jobs SET ro=?, vehicle=?, owner=?, vin=?, insurer=?, claim=?, adjuster=?, types=?, lines=?, tax_pct=?, subtotal=?, total=?, updated=?' + (sent ? ", status='Sent', invoiced_at=?, status_at=?" : '') + ' WHERE id = ?').bind(...f, t, ...(sent ? [t, t] : []), id).run();
+      await env.DB.prepare('UPDATE cp_bill_jobs SET ro=?, vehicle=?, owner=?, vin=?, insurer=?, claim=?, adjuster=?, types=?, lines=?, tax_pct=?, markup_pct=?, subtotal=?, total=?, updated=?' + (sent ? ", status='Sent', invoiced_at=?, status_at=?" : '') + ' WHERE id = ?').bind(...f, t, ...(sent ? [t, t] : []), id).run();
       if (sent) await activity(env, u.shop_id, s('by', 40) || u.login, 'bill', 'Billables invoice ' + invNo(id) + ' made: RO ' + ro + ', $' + total.toFixed(2));
     } else {
-      const ins = await env.DB.prepare("INSERT INTO cp_bill_jobs (ro, vehicle, owner, vin, insurer, claim, adjuster, types, lines, tax_pct, subtotal, total, shop_id, status, paid, created, created_by, updated, invoiced_at, status_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)").bind(...f, u.shop_id, finish ? 'Sent' : 'Draft', t, s('by', 40) || u.login, t, finish ? t : null, t).run();
+      const ins = await env.DB.prepare("INSERT INTO cp_bill_jobs (ro, vehicle, owner, vin, insurer, claim, adjuster, types, lines, tax_pct, markup_pct, subtotal, total, shop_id, status, paid, created, created_by, updated, invoiced_at, status_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)").bind(...f, u.shop_id, finish ? 'Sent' : 'Draft', t, s('by', 40) || u.login, t, finish ? t : null, t).run();
       id = ins.meta.last_row_id;
       await activity(env, u.shop_id, s('by', 40) || u.login, 'bill', finish ? 'Billables invoice ' + invNo(id) + ' made: RO ' + ro + ', $' + total.toFixed(2) : 'Billables job started: RO ' + ro);
     }
@@ -283,7 +290,8 @@ export async function billFile(env, id, shopLimit) {
     shop: shop.name, head: String(shop.bill_head || '').split('\n').filter(Boolean), number: o.number,
     date: new Date(o.invoiced_at || o.created).toLocaleDateString('en-US', { timeZone: 'America/New_York', month: '2-digit', day: '2-digit', year: 'numeric' }),
     insurer: o.insurer, claim: o.claim, adjuster: o.adjuster, vehicle: o.vehicle, owner: o.owner, ro: o.ro, vin: o.vin, repair: o.types.join(', '),
-    rows: o.lines.map((l) => ({ part: l.code, name: l.descr, reason: l.reason, qty: l.qty, uom: l.uom, price: l.price })),
+    rows: o.lines.map((l) => { const u = unitAt(l.price, o.markup_pct); return { part: l.code, name: l.descr, reason: l.reason, qty: l.qty, uom: l.uom, price: u, amount: r2(l.qty * u) }; }),
+    marked: o.markup_pct > 0, priceHead: o.markup_pct > 0 ? 'Price' : 'List Price',
     subtotal: o.subtotal, taxPct: o.tax_pct, tax: r2(o.total - o.subtotal), total: o.total, photos,
   });
   return new Response(pdf, { headers: { 'content-type': 'application/pdf', 'content-disposition': 'inline; filename="Materials Invoice ' + o.number + ' RO ' + String(o.ro).replace(/[^A-Za-z0-9\-]/g, '') + '.pdf"', 'cache-control': 'no-store' } });
@@ -291,6 +299,6 @@ export async function billFile(env, id, shopLimit) {
 
 // ---------- admin ----------
 export async function adminBill(env, shopId) {
-  const jobs = ((await env.DB.prepare('SELECT id, ro, vehicle, insurer, total, paid, status, created, invoiced_at FROM cp_bill_jobs WHERE shop_id = ? ORDER BY id DESC LIMIT 60').bind(shopId).all()).results || []).map((j) => ({ ...j, number: invNo(j.id) }));
+  const jobs = ((await env.DB.prepare('SELECT id, ro, vehicle, insurer, total, paid, status, created, invoiced_at, markup_pct FROM cp_bill_jobs WHERE shop_id = ? ORDER BY id DESC LIMIT 60').bind(shopId).all()).results || []).map((j) => ({ ...j, number: invNo(j.id) }));
   return jobs;
 }

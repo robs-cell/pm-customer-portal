@@ -93,7 +93,7 @@ export function billPdf(inv) {
   };
 
   // ---- item table ----
-  const IC = [{ k: 'part', t: 'Item Number', w: 66 }, { k: 'name', t: 'Item Description', w: 0 }, { k: 'qty', t: 'Qty', w: 30, r: 1 }, { k: 'uom', t: 'Unit', w: 46 }, { k: 'price', t: 'List Price', w: 60, r: 1 }, { k: 'amt', t: 'Total', w: 66, r: 1 }];
+  const IC = [{ k: 'part', t: 'Item Number', w: 66 }, { k: 'name', t: 'Item Description', w: 0 }, { k: 'qty', t: 'Qty', w: 30, r: 1 }, { k: 'uom', t: 'Unit', w: 46 }, { k: 'price', t: inv.priceHead || 'List Price', w: 60, r: 1 }, { k: 'amt', t: 'Total', w: 66, r: 1 }];
   IC[1].w = PW - 2 * M - IC.reduce((a, c) => a + c.w, 0);
   const XS = []; { let x = M; for (const c of IC) { XS.push(x); x += c.w; } XS.push(PW - M); }
   let top = 0, y = 0;
@@ -121,13 +121,13 @@ export function billPdf(inv) {
       let yy = by; for (const l of nl) { T(XS[1] + 5, yy, 9.5, l); yy -= 11.5; }
       for (const l of rl) { T(XS[1] + 5, yy, 8.5, l, false, MUT); yy -= 10.5; }
       TR(XS[3] - 5, by, 9.5, qty(r.qty)); T(XS[3] + 5, by, 9.5, UNIT[String(r.uom || '').toUpperCase()] || r.uom || 'EACH');
-      TR(XS[5] - 5, by, 9.5, money(r.price).slice(1)); TR(XS[6] - 5, by, 9.5, money(r.qty * r.price).slice(1));
+      TR(XS[5] - 5, by, 9.5, money(r.price).slice(1)); TR(XS[6] - 5, by, 9.5, money(r.amount != null ? r.amount : r.qty * r.price).slice(1));
       y -= h; ops.push(`0.8 0.8 0.8 RG 0.4 w ${M} ${y.toFixed(1)} m ${PW - M} ${y.toFixed(1)} l S`);
     }
   }
   closeTable();
   // ---- totals + note ----
-  const note = wrap('These materials were used on this vehicle and are not included in the repair estimate. Prices are manufacturer list price. Each line shows why it was needed. Repair procedure references are available on request.' + ((inv.photos || []).length ? ' Photos of the work follow this page.' : ''), 9, 300, false, 6);
+  const note = wrap('These materials were used on this vehicle and are not included in the repair estimate. ' + (inv.marked ? '' : 'Prices are manufacturer list price. ') + 'Each line shows why it was needed. Repair procedure references are available on request.' + ((inv.photos || []).length ? ' Photos of the work follow this page.' : ''), 9, 300, false, 6);
   const need = 30 + Math.max(note.length * 12, 66);
   if (y - need < 50) { flush(); y = header(false) + 12; }
   y -= 22;

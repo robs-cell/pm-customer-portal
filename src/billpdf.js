@@ -33,94 +33,131 @@ export function jpegInfo(b) {
   return null;
 }
 
+const UNIT = { EA: 'EACH', CA: 'CAN', BG: 'BAG', KT: 'KIT', PK: 'PACK', CT: 'CARTON', RO: 'ROLL', BO: 'BOTTLE', CS: 'CASE', BX: 'BOX', DR: 'DRUM', GLL: 'GAL', QT: 'QT', ST: 'SHEET', AS: 'ASSY', PR: 'PAIR', SET: 'SET', BC: 'BOX' };
+// heading a line is grouped under on the invoice (like a paint invoice's Paint / Clearcoat / Supplies)
+export function billGroup(name) {
+  const n = String(name || '').toLowerCase();
+  if (/seam seal|sealer tip|sealer tape|drip-chek|strip calk/.test(n)) return 'Seam sealers';
+  if (/weld-thru|cavity wax|undercoat|rocker|body schutz|rubberized|corrosion|anti-corrosion/.test(n)) return 'Corrosion protection';
+  if (/foam|nvh|dampen|sound dead|flutter/.test(n)) return 'Foams and NVH';
+  if (/adhesive|bonding|nozzle|mixing|primer|promoter|urethane/.test(n)) return 'Adhesives';
+  return 'Other materials';
+}
+const GROUPS = ['Adhesives', 'Seam sealers', 'Corrosion protection', 'Foams and NVH', 'Other materials'];
+
 /**
- * inv: { shop, head:[lines], number, date, insurer, claim, adjuster, vehicle, ro, vin, repair,
- *        rows:[{part, name, reason, qty, price}], subtotal, taxPct, tax, total, photos:[{label, bytes}] }
+ * Laid out like the Paint Masters customer invoice (Dec 14, 2026): shop name and address top left, title top right,
+ * Bill To / Vehicle blocks, a ruled header row, a ruled item table grouped under headings, totals bottom right.
+ * No logo: Paint Masters shows only as "Supplier", the way shops' paint invoices already show it.
+ * inv: { shop, head:[lines], number, date, insurer, claim, adjuster, owner, vehicle, ro, vin, repair,
+ *        rows:[{part, name, reason, qty, uom, price}], subtotal, taxPct, tax, total, photos:[{label, bytes}] }
  */
 export function billPdf(inv) {
-  const PW = 612, PH = 792, M = 48, INK = '0.067 0.078 0.094', MUT = '0.29 0.357 0.439', BLUE = '0.102 0.435 0.82', BG = '0.953 0.965 0.98', LINE = '0.851 0.886 0.933';
-  const pages = []; let ops = [], y = 0, pageNo = 0;
-  const T = (x, yy, size, txt, bold, rgb) => ops.push(`BT /${bold ? 'F2' : 'F1'} ${size} Tf ${rgb || INK} rg ${x.toFixed(1)} ${yy.toFixed(1)} Td (${esc(txt)}) Tj ET`);
+  const PW = 612, PH = 792, M = 36, INK = '0 0 0', MUT = '0.3 0.3 0.3', GRID = '0.35 0.35 0.35', FILL = '0.93 0.93 0.93';
+  const pages = []; let ops = [];
+  const T = (x, yy, size, txt, bold, rgb) => ops.push(`BT /${bold ? 'F2' : 'F1'} ${size} Tf ${rgb || INK} rg ${(+x).toFixed(1)} ${(+yy).toFixed(1)} Td (${esc(txt)}) Tj ET`);
   const TR = (xr, yy, size, txt, bold, rgb) => T(xr - W(txt, size, bold), yy, size, txt, bold, rgb);
-  const R = (x, yy, w, h, rgb) => ops.push(`${rgb} rg ${x} ${yy.toFixed(1)} ${w} ${h} re f`);
-  const Lh = (x1, yy, x2, rgb, wd) => ops.push(`${rgb} RG ${wd || 0.6} w ${x1} ${yy.toFixed(1)} m ${x2} ${yy.toFixed(1)} l S`);
-  const footer = () => { Lh(M, 44, PW - M, LINE); T(M, 30, 8, 'Page ' + pageNo, false, MUT); TR(PW - M, 30, 8, 'Prepared with Paint Masters - Refinish Made Easy', false, MUT); };
-  const flush = () => { if (ops.length) { footer(); pages.push({ ops: ops.join('\n'), img: null }); } ops = []; };
-  const cols = { part: M, name: M + 62, qty: 424, price: 490, amt: PW - M };
-  const tableHead = () => {
-    Lh(M, y - 6, PW - M, INK, 1.2);
-    T(cols.part, y, 8, 'PART #', true, MUT); T(cols.name, y, 8, 'MATERIAL AND REASON', true, MUT);
-    TR(cols.qty, y, 8, 'QTY', true, MUT); TR(cols.price, y, 8, 'LIST', true, MUT); TR(cols.amt, y, 8, 'AMOUNT', true, MUT);
-    y -= 22;
-  };
-  const newPage = (first, bare) => {
-    flush(); pageNo++;
+  const TC = (x1, x2, yy, size, txt, bold) => T((x1 + x2) / 2 - W(txt, size, bold) / 2, yy, size, txt, bold);
+  const R = (x, yy, w, h, rgb) => ops.push(`${rgb} rg ${(+x).toFixed(1)} ${(+yy).toFixed(1)} ${(+w).toFixed(1)} ${(+h).toFixed(1)} re f`);
+  const BOX = (x, yy, w, h) => ops.push(`${GRID} RG 0.7 w ${(+x).toFixed(1)} ${(+yy).toFixed(1)} ${(+w).toFixed(1)} ${(+h).toFixed(1)} re S`);
+  const VL = (x, y1, y2) => ops.push(`${GRID} RG 0.7 w ${(+x).toFixed(1)} ${(+y1).toFixed(1)} m ${(+x).toFixed(1)} ${(+y2).toFixed(1)} l S`);
+  const flush = () => { pages.push({ ops: ops.join('\n'), img: null }); ops = []; };
+  const fit = (s, size, max, bold) => wrap(s, size, max, bold, 1)[0] || '';
+
+  // ---- page header (every page, like the Comcept invoice) ----
+  const header = (first) => {
+    T(M, PH - 46, 15, fit(inv.shop, 15, 330, true), true);
+    let hy = PH - 62; for (const l of (inv.head || []).slice(0, 4)) { T(M, hy, 10, fit(l, 10, 330)); hy -= 12.5; }
+    TR(PW - M, PH - 50, 20, 'MATERIALS INVOICE', true);
+    TR(PW - M, PH - 66, 9, 'Materials not included in the repair estimate', false, MUT);
+    let y = PH - 128;
     if (first) {
-      // shop letterhead (left) and the title (right)
-      T(M, PH - 62, 20, wrap(inv.shop, 20, 300, true, 1)[0] || '', true);
-      let hy = PH - 78; for (const l of (inv.head || []).slice(0, 4)) { T(M, hy, 10, wrap(l, 10, 300, false, 1)[0] || '', false, MUT); hy -= 13; }
-      TR(PW - M, PH - 58, 16, 'MATERIALS INVOICE', true);
-      TR(PW - M, PH - 74, 10, 'Not-included materials', false, MUT);
-      TR(PW - M, PH - 87, 10, 'Invoice ' + inv.number + '  -  ' + inv.date, false, MUT);
-      y = Math.min(hy, PH - 100) - 4;
-      R(M, y, PW - 2 * M, 3, BLUE); y -= 16;
-      // bill to / vehicle
-      const bw = (PW - 2 * M - 16) / 2, bh = 74;
-      R(M, y - bh, bw, bh, BG); R(M + bw + 16, y - bh, bw, bh, BG);
-      const box = (x, label, lines) => { T(x + 12, y - 16, 8, label, true, MUT); let yy = y - 31; lines.filter(Boolean).slice(0, 3).forEach((l, i) => { T(x + 12, yy, 10.5, wrap(l, 10.5, bw - 24, i === 0, 1)[0] || '', i === 0); yy -= 15; }); };
-      box(M, 'BILL TO', [inv.insurer || 'Insurance company', inv.claim ? 'Claim ' + inv.claim : '', inv.adjuster ? 'Adjuster: ' + inv.adjuster : '']);
-      box(M + bw + 16, 'VEHICLE', [[inv.vehicle, inv.ro ? 'RO ' + inv.ro : ''].filter(Boolean).join('  -  '), inv.vin ? 'VIN ' + inv.vin : '', inv.repair ? 'Repair: ' + inv.repair : '']);
-      y -= bh + 26;
-    } else {
-      T(M, PH - 56, 11, inv.shop + '  -  Invoice ' + inv.number + (inv.ro ? '  -  RO ' + inv.ro : ''), true); y = PH - 84;
-    }
-    if (!bare) tableHead();
+      // Bill To (insurer) and Vehicle (customer)
+      const c1 = M + 24, c2 = 330;
+      T(c1, y, 12, 'Bill To:', true); T(c2, y, 12, 'Customer / Vehicle:', true);
+      const L1 = [inv.insurer || 'Insurance company', inv.claim ? 'Claim # ' + inv.claim : '', inv.adjuster ? 'Adjuster: ' + inv.adjuster : ''].filter(Boolean);
+      const L2 = [inv.owner, inv.vehicle, inv.vin ? 'VIN ' + inv.vin : ''].filter(Boolean);
+      let a = y - 17, b = y - 17;
+      L1.forEach((l) => { T(c1, a, 10, fit(l, 10, c2 - c1 - 20)); a -= 13; });
+      L2.forEach((l) => { T(c2, b, 10, fit(l, 10, PW - M - c2)); b -= 13; });
+      y = Math.min(a, b) - 16;
+    } else y += 34;
+    // ruled header row
+    const cols = [['Invoice Number', inv.number, 70], ['Invoice Date', inv.date, 72], ['RO Number', inv.ro, 76], ['Claim Number', inv.claim, 96], ['Repair', inv.repair, 0], ['Supplier', 'Paint Masters', 80]];
+    const fixed = cols.reduce((a, c) => a + c[2], 0); cols[4][2] = PW - 2 * M - fixed;
+    const h1 = 16, h2 = 18; let x = M;
+    R(M, y - h1, PW - 2 * M, h1, FILL); BOX(M, y - h1 - h2, PW - 2 * M, h1 + h2);
+    ops.push(`${GRID} RG 0.7 w ${M} ${(y - h1).toFixed(1)} m ${PW - M} ${(y - h1).toFixed(1)} l S`);
+    cols.forEach((c, i) => { if (i) VL(x, y, y - h1 - h2); TC(x, x + c[2], y - 11.5, 8, c[0], true); TC(x, x + c[2], y - h1 - 12.5, 9, fit(c[1] || '', 9, c[2] - 6), false); x += c[2]; });
+    return y - h1 - h2 - 12;
   };
+
+  // ---- item table ----
+  const IC = [{ k: 'part', t: 'Item Number', w: 66 }, { k: 'name', t: 'Item Description', w: 0 }, { k: 'qty', t: 'Qty', w: 30, r: 1 }, { k: 'uom', t: 'Unit', w: 46 }, { k: 'price', t: 'List Price', w: 60, r: 1 }, { k: 'amt', t: 'Total', w: 66, r: 1 }];
+  IC[1].w = PW - 2 * M - IC.reduce((a, c) => a + c.w, 0);
+  const XS = []; { let x = M; for (const c of IC) { XS.push(x); x += c.w; } XS.push(PW - M); }
+  let top = 0, y = 0;
+  const tableHead = () => {
+    const h = 18; R(M, y - h, PW - 2 * M, h, FILL); BOX(M, y - h, PW - 2 * M, h);
+    IC.forEach((c, i) => { if (i) VL(XS[i], y, y - h); TC(XS[i], XS[i + 1], y - 12.5, 8.5, c.t, true); });
+    top = y; y -= h;
+  };
+  const closeTable = () => { if (top > y) { BOX(M, y, PW - 2 * M, top - y); for (let i = 1; i < IC.length; i++) VL(XS[i], top, y); } };
+  const newPage = (first) => { if (!first) { closeTable(); flush(); } y = header(first); tableHead(); };
   newPage(true);
-  const nameW = cols.qty - 44 - cols.name;
-  for (const r of inv.rows || []) {
-    const nl = wrap(r.name, 10, nameW, true, 2), rl = wrap(r.reason || '', 9, nameW, false, 2);
-    const h = nl.length * 13 + rl.length * 12 + 8;
-    if (y - h < 70) newPage(false);
-    T(cols.part, y, 10, r.part, true);
-    let yy = y; for (const l of nl) { T(cols.name, yy, 10, l, true); yy -= 13; }
-    for (const l of rl) { T(cols.name, yy, 9, l, false, MUT); yy -= 12; }
-    TR(cols.qty, y, 10, qty(r.qty)); TR(cols.price, y, 10, money(r.price)); TR(cols.amt, y, 10, money(r.qty * r.price), true);
-    y -= h; Lh(M, y + 8, PW - M, LINE); y -= 6;
+  const groups = {};
+  for (const r of inv.rows || []) (groups[billGroup(r.name)] = groups[billGroup(r.name)] || []).push(r);
+  const descW = IC[1].w - 10;
+  for (const g of GROUPS) {
+    const rows = groups[g]; if (!rows) continue;
+    if (y - 46 < 70) newPage(false);
+    T(XS[1] + 5, y - 13, 9.5, g, true); ops.push(`${GRID} RG 0.4 w ${M} ${(y - 18).toFixed(1)} m ${PW - M} ${(y - 18).toFixed(1)} l S`); y -= 18;
+    for (const r of rows) {
+      const nl = wrap(r.name, 9.5, descW, false, 2), rl = wrap(r.reason || '', 8.5, descW, false, 2);
+      const h = 7 + nl.length * 11.5 + rl.length * 10.5 + 4;
+      if (y - h < 70) { newPage(false); T(XS[1] + 5, y - 13, 9.5, g + ' (continued)', true); y -= 18; }
+      const by = y - 13;
+      T(XS[0] + 5, by, 9.5, fit(r.part, 9.5, IC[0].w - 8));
+      let yy = by; for (const l of nl) { T(XS[1] + 5, yy, 9.5, l); yy -= 11.5; }
+      for (const l of rl) { T(XS[1] + 5, yy, 8.5, l, false, MUT); yy -= 10.5; }
+      TR(XS[3] - 5, by, 9.5, qty(r.qty)); T(XS[3] + 5, by, 9.5, UNIT[String(r.uom || '').toUpperCase()] || r.uom || 'EACH');
+      TR(XS[5] - 5, by, 9.5, money(r.price).slice(1)); TR(XS[6] - 5, by, 9.5, money(r.qty * r.price).slice(1));
+      y -= h; ops.push(`0.8 0.8 0.8 RG 0.4 w ${M} ${y.toFixed(1)} m ${PW - M} ${y.toFixed(1)} l S`);
+    }
   }
-  // totals
-  const tl = inv.tax > 0 ? 3 : 2;
-  if (y - (tl * 18 + 40) < 60) newPage(false, true);
-  y -= 8;
-  const tx = PW - M - 230;
-  T(tx, y, 10.5, 'Subtotal', false, MUT); TR(PW - M, y, 10.5, money(inv.subtotal), false, MUT); y -= 17;
-  if (inv.tax > 0) { T(tx, y, 10.5, 'Tax (' + qty(inv.taxPct) + '%)', false, MUT); TR(PW - M, y, 10.5, money(inv.tax), false, MUT); y -= 17; }
-  Lh(tx, y + 6, PW - M, INK, 1.2); y -= 12;
-  T(tx, y, 14, 'Total due', true); TR(PW - M, y, 14, money(inv.total), true); y -= 30;
-  // note
-  const note = wrap('These materials were used on this vehicle and are not included in the repair estimate. Prices are manufacturer list price. Each line shows why it was needed. Repair procedure references are available from the shop on request.' + ((inv.photos || []).length ? ' Photos of the work follow this page.' : ''), 9.5, PW - 2 * M - 28, false, 5);
-  const nh = note.length * 13 + 18;
-  if (y - nh < 60) newPage(false, true);
-  R(M, y - nh + 10, PW - 2 * M, nh, BG);
-  let ny = y - 6; for (const l of note) { T(M + 14, ny, 9.5, l, false, '0.231 0.271 0.322'); ny -= 13; }
+  closeTable();
+  // ---- totals + note ----
+  const note = wrap('These materials were used on this vehicle and are not included in the repair estimate. Prices are manufacturer list price. Each line shows why it was needed. Repair procedure references are available on request.' + ((inv.photos || []).length ? ' Photos of the work follow this page.' : ''), 9, 300, false, 6);
+  const need = 30 + Math.max(note.length * 12, 66);
+  if (y - need < 50) { flush(); y = header(false) + 12; }
+  y -= 22;
+  const lx = PW - M - 200;
+  const tot = [['Sub Total:', money(inv.subtotal).slice(1)]].concat(inv.tax > 0 ? [['Sales Tax (' + qty(inv.taxPct) + '%):', money(inv.tax).slice(1)]] : []);
+  let ty = y; for (const [a, b] of tot) { TR(PW - M - 90, ty, 10, a, true); TR(PW - M - 4, ty, 10, b); ty -= 15; }
+  TR(PW - M - 90, ty, 11, 'Invoice Total:', true); TR(PW - M - 4, ty, 11, money(inv.total), true); ty -= 15;
+  TR(PW - M - 90, ty, 11, 'Balance Due:', true); TR(PW - M - 4, ty, 11, money(inv.total), true);
+  let ny = y; for (const l of note) { T(M, ny, 9, l, false, MUT); ny -= 12; }
   flush();
 
-  // photo pages, two per page
+  // ---- photo pages, two per page ----
   const ph = (inv.photos || []).map((p) => ({ ...p, info: jpegInfo(p.bytes) })).filter((p) => p.info && p.info.w > 0 && p.info.h > 0 && (p.info.n === 3 || p.info.n === 1));
   const imgs = [];
   for (let i = 0; i < ph.length; i += 2) {
-    ops = []; pageNo++;
-    T(M, PH - 56, 11, inv.shop + '  -  Invoice ' + inv.number + (inv.ro ? '  -  RO ' + inv.ro : '') + '  -  Photos', true);
+    ops = [];
+    T(M, PH - 46, 13, fit(inv.shop, 13, 330, true), true); TR(PW - M, PH - 46, 13, 'PHOTOS', true);
+    T(M, PH - 62, 9.5, 'Invoice ' + inv.number + (inv.ro ? '  -  RO ' + inv.ro : '') + (inv.claim ? '  -  Claim ' + inv.claim : ''), false, MUT);
     const used = [];
     ph.slice(i, i + 2).forEach((p, k) => {
-      const top = PH - 80 - k * 330, maxW = PW - 2 * M, maxH = 290;
+      const tp = PH - 88 - k * 335, maxW = PW - 2 * M, maxH = 295;
       const s = Math.min(maxW / p.info.w, maxH / p.info.h), w = p.info.w * s, h = p.info.h * s;
-      T(M, top, 10, p.label || 'Photo', true, MUT);
-      const name = 'P' + (imgs.length + 1); imgs.push(p); used.push(imgs.length - 1);
-      ops.push(`q ${w.toFixed(1)} 0 0 ${h.toFixed(1)} ${M} ${(top - 10 - h).toFixed(1)} cm /${name} Do Q`);
+      T(M, tp, 10, p.label || 'Photo', true);
+      imgs.push(p); used.push(imgs.length - 1);
+      ops.push(`q ${w.toFixed(1)} 0 0 ${h.toFixed(1)} ${M} ${(tp - 8 - h).toFixed(1)} cm /P${imgs.length} Do Q`);
     });
-    footer(); pages.push({ ops: ops.join('\n'), img: used });
+    pages.push({ ops: ops.join('\n'), img: used });
   }
+  // page numbers "1 of N", bottom right like the invoice
+  pages.forEach((pg, i) => { ops = []; TR(PW - M, 26, 9, (i + 1) + ' of ' + pages.length); pg.ops += '\n' + ops.join('\n'); });
 
   // ---- assemble ----
   const enc = new TextEncoder(), s = (x) => enc.encode(x);
@@ -143,6 +180,6 @@ export function billPdf(inv) {
   objs.forEach((parts, i) => { xref.push(off); const head = s(`${i + 1} 0 obj\n`), tail = s('\nendobj\n'); out.push(head, ...parts, tail); off += head.length + parts.reduce((a, p) => a + p.length, 0) + tail.length; });
   out.push(s(`xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + xref.map((o) => String(o).padStart(10, '0') + ' 00000 n \n').join('') + `trailer\n<< /Size ${objs.length + 1} /Root ${catalog} 0 R >>\nstartxref\n${off}\n%%EOF\n`));
   const total = out.reduce((a, p) => a + p.length, 0);
-  const buf = new Uint8Array(total); let p = 0; for (const x of out) { buf.set(x, p); p += x.length; }
+  const buf = new Uint8Array(total); let q = 0; for (const x of out) { buf.set(x, q); q += x.length; }
   return buf;
 }

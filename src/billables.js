@@ -20,6 +20,7 @@ export const BILL_ALTERS = [
   'ALTER TABLE cp_shops ADD COLUMN bill_enabled INTEGER DEFAULT 0',
   'ALTER TABLE cp_shops ADD COLUMN bill_head TEXT',
   'ALTER TABLE cp_shops ADD COLUMN bill_tax REAL',
+  'ALTER TABLE cp_bill_jobs ADD COLUMN owner TEXT',
 ];
 
 const J = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
@@ -155,7 +156,7 @@ async function findItems(env, q) {
 
 // ---------- jobs ----------
 const invNo = (id) => 'B-' + String(id).padStart(4, '0');
-const jobOut = (j) => ({ id: j.id, number: invNo(j.id), ro: j.ro || '', vehicle: j.vehicle || '', vin: j.vin || '', insurer: j.insurer || '', claim: j.claim || '', adjuster: j.adjuster || '', types: JSON.parse(j.types || '[]'), lines: JSON.parse(j.lines || '[]'), tax_pct: j.tax_pct || 0, subtotal: j.subtotal || 0, total: j.total || 0, status: j.status || 'Draft', paid: j.paid || 0, ins_note: j.ins_note || '', created: j.created, created_by: j.created_by || '', invoiced_at: j.invoiced_at || '', status_at: j.status_at || '', photos: j.photos || 0 });
+const jobOut = (j) => ({ id: j.id, number: invNo(j.id), ro: j.ro || '', vehicle: j.vehicle || '', owner: j.owner || '', vin: j.vin || '', insurer: j.insurer || '', claim: j.claim || '', adjuster: j.adjuster || '', types: JSON.parse(j.types || '[]'), lines: JSON.parse(j.lines || '[]'), tax_pct: j.tax_pct || 0, subtotal: j.subtotal || 0, total: j.total || 0, status: j.status || 'Draft', paid: j.paid || 0, ins_note: j.ins_note || '', created: j.created, created_by: j.created_by || '', invoiced_at: j.invoiced_at || '', status_at: j.status_at || '', photos: j.photos || 0 });
 async function jobsFor(env, shop, limit) {
   const since = new Date(Date.now() - 365 * 864e5).toISOString();
   return ((await env.DB.prepare("SELECT j.*, (SELECT COUNT(*) FROM cp_bill_photos p WHERE p.job_id = j.id) photos FROM cp_bill_jobs j WHERE j.shop_id = ? AND (j.status IN ('Draft','Sent','Partial') OR j.created >= ?) ORDER BY j.id DESC LIMIT ?").bind(shop, since, limit || 300).all()).results || []).map(jobOut);
@@ -219,15 +220,15 @@ export async function billApi(req, env, u, url, activity) {
     const subtotal = r2(lines.reduce((a, l) => a + l.qty * l.price, 0)), total = r2(subtotal + r2(subtotal * taxPct / 100));
     const finish = !!b.finish;
     if (finish && !lines.length) return J({ error: 'Tick at least one material before you make the invoice.' }, 400);
-    const f = [ro, s('vehicle', 80), s('vin', 20).toUpperCase(), s('insurer', 80), s('claim', 40), s('adjuster', 120), JSON.stringify(types), JSON.stringify(lines), taxPct, subtotal, total];
+    const f = [ro, s('vehicle', 80), s('owner', 60), s('vin', 20).toUpperCase(), s('insurer', 80), s('claim', 40), s('adjuster', 120), JSON.stringify(types), JSON.stringify(lines), taxPct, subtotal, total];
     const t = now(); let id;
     if (j) {
       id = j.id;
       const sent = finish && j.status === 'Draft';
-      await env.DB.prepare('UPDATE cp_bill_jobs SET ro=?, vehicle=?, vin=?, insurer=?, claim=?, adjuster=?, types=?, lines=?, tax_pct=?, subtotal=?, total=?, updated=?' + (sent ? ", status='Sent', invoiced_at=?, status_at=?" : '') + ' WHERE id = ?').bind(...f, t, ...(sent ? [t, t] : []), id).run();
+      await env.DB.prepare('UPDATE cp_bill_jobs SET ro=?, vehicle=?, owner=?, vin=?, insurer=?, claim=?, adjuster=?, types=?, lines=?, tax_pct=?, subtotal=?, total=?, updated=?' + (sent ? ", status='Sent', invoiced_at=?, status_at=?" : '') + ' WHERE id = ?').bind(...f, t, ...(sent ? [t, t] : []), id).run();
       if (sent) await activity(env, u.shop_id, s('by', 40) || u.login, 'bill', 'Billables invoice ' + invNo(id) + ' made: RO ' + ro + ', $' + total.toFixed(2));
     } else {
-      const ins = await env.DB.prepare("INSERT INTO cp_bill_jobs (ro, vehicle, vin, insurer, claim, adjuster, types, lines, tax_pct, subtotal, total, shop_id, status, paid, created, created_by, updated, invoiced_at, status_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)").bind(...f, u.shop_id, finish ? 'Sent' : 'Draft', t, s('by', 40) || u.login, t, finish ? t : null, t).run();
+      const ins = await env.DB.prepare("INSERT INTO cp_bill_jobs (ro, vehicle, owner, vin, insurer, claim, adjuster, types, lines, tax_pct, subtotal, total, shop_id, status, paid, created, created_by, updated, invoiced_at, status_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)").bind(...f, u.shop_id, finish ? 'Sent' : 'Draft', t, s('by', 40) || u.login, t, finish ? t : null, t).run();
       id = ins.meta.last_row_id;
       await activity(env, u.shop_id, s('by', 40) || u.login, 'bill', finish ? 'Billables invoice ' + invNo(id) + ' made: RO ' + ro + ', $' + total.toFixed(2) : 'Billables job started: RO ' + ro);
     }
@@ -280,9 +281,9 @@ export async function billFile(env, id, shopLimit) {
   const photos = ((await env.DB.prepare('SELECT label, data FROM cp_bill_photos WHERE job_id = ? ORDER BY id').bind(id).all()).results || []).map((p) => { const d = /^data:image\/jpeg;base64,(.+)$/.exec(p.data || ''); return d ? { label: p.label, bytes: Uint8Array.from(atob(d[1]), (c) => c.charCodeAt(0)) } : null; }).filter(Boolean);
   const pdf = billPdf({
     shop: shop.name, head: String(shop.bill_head || '').split('\n').filter(Boolean), number: o.number,
-    date: new Date(o.invoiced_at || o.created).toLocaleDateString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', year: 'numeric' }),
-    insurer: o.insurer, claim: o.claim, adjuster: o.adjuster, vehicle: o.vehicle, ro: o.ro, vin: o.vin, repair: o.types.join(', '),
-    rows: o.lines.map((l) => ({ part: l.part || l.code, name: l.descr, reason: l.reason, qty: l.qty, price: l.price })),
+    date: new Date(o.invoiced_at || o.created).toLocaleDateString('en-US', { timeZone: 'America/New_York', month: '2-digit', day: '2-digit', year: 'numeric' }),
+    insurer: o.insurer, claim: o.claim, adjuster: o.adjuster, vehicle: o.vehicle, owner: o.owner, ro: o.ro, vin: o.vin, repair: o.types.join(', '),
+    rows: o.lines.map((l) => ({ part: l.code, name: l.descr, reason: l.reason, qty: l.qty, uom: l.uom, price: l.price })),
     subtotal: o.subtotal, taxPct: o.tax_pct, tax: r2(o.total - o.subtotal), total: o.total, photos,
   });
   return new Response(pdf, { headers: { 'content-type': 'application/pdf', 'content-disposition': 'inline; filename="Materials Invoice ' + o.number + ' RO ' + String(o.ro).replace(/[^A-Za-z0-9\-]/g, '') + '.pdf"', 'cache-control': 'no-store' } });

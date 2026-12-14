@@ -48,4 +48,5 @@ Server: `src/billables.js`, invoice PDF: `src/billpdf.js`, browser: `public/port
 - Repair types are the same for every shop and edited in admin ("Billables repair types, all shops").
 - Tax: each shop sets its own rate under "Invoice heading & tax" (0 by default).
 - Not built: emailing the insurer from Paint Masters (the shop sends the PDF itself), free vs paid plan.
-- Tables: `cp_bill_jobs`, `cp_bill_photos`, `cp_bill_prices`; shop columns `bill_enabled`, `bill_head`, `bill_tax`. Invoice file: `/bill/<id>.pdf`.
+- Tables: `cp_bill_jobs`, `cp_bill_photos`, `cp_bill_prices`; shop columns `bill_enabled`, `bill_head`, `bill_tax`; job column `owner` (customer name, Dec 14). Invoice file: `/bill/<id>.pdf`.
+- Dec 14, 2026: invoice PDF laid out like the Paint Masters customer invoice (shop name top left, MATERIALS INVOICE top right, Bill To / Customer-Vehicle, ruled header row with Supplier: Paint Masters, ruled item table grouped Adhesives / Seam sealers / Corrosion protection / Foams and NVH, totals bottom right, "1 of N"). No logos: modeled on DJ's paint invoice, where Paint Masters shows only as Supplier.

@@ -26,7 +26,7 @@ function blSettings(){var s=BL.data.shop;return '<div class="card"><span class="
 function blSetSave(){post('/api/bill/settings',{head:document.getElementById('blh').value,tax:document.getElementById('blt').value}).then(function(j){if(j.error)return blErr(j.error);BL.set=false;BL.msg='<div class="msg ok">Saved.</div>';BL.data=null;draw();});}
 
 /* ---------- job editor ---------- */
-function blNew(){BL.job={id:0,ro:'',vehicle:'',vin:'',insurer:'',claim:'',adjuster:'',types:[],lines:[],tax_pct:BL.data.shop.tax||0,status:'Draft',paid:0,ins_note:''};BL.photos=[];BL.step=1;BL.view='edit';BL.found=null;BL.fq='';draw();window.scrollTo(0,0);}
+function blNew(){BL.job={id:0,ro:'',vehicle:'',owner:'',vin:'',insurer:'',claim:'',adjuster:'',types:[],lines:[],tax_pct:BL.data.shop.tax||0,status:'Draft',paid:0,ins_note:''};BL.photos=[];BL.step=1;BL.view='edit';BL.found=null;BL.fq='';draw();window.scrollTo(0,0);}
 function blOpen(id){getJ('/api/bill/job?id='+id).then(function(j){if(!j)return;if(j.error)return blErr(j.error);BL.job=j.job;BL.photos=j.photos||[];BL.job.lines.forEach(function(l){l.on=true;});blMerge();BL.step=j.job.status==='Draft'?3:5;BL.view='edit';BL.found=null;BL.fq='';draw();window.scrollTo(0,0);});}
 function blBack(){BL.view='list';BL.job=null;BL.data=null;draw();window.scrollTo(0,0);}
 /* suggested products for the picked repair types, keeping what the user already set */
@@ -34,7 +34,7 @@ function blMerge(){var J=BL.job,by={};J.lines.forEach(function(l){by[l.code]=l;}
   (BL.data.types||[]).forEach(function(t){if(J.types.indexOf(t.name)<0)return;t.items.forEach(function(i){if(seen[i.code])return;seen[i.code]=1;var p=BL.data.prod[i.code],o=by[i.code];
     out.push(o?o:{code:i.code,part:p.part,descr:p.descr,uom:p.uom,price:p.price,qty:i.qty,reason:i.reason||'',on:!i.off});});});
   J.lines.forEach(function(l){if(!seen[l.code]&&(l.custom||l.on)){if(!l.custom)l.custom=1;out.push(l);}});J.lines=out;}
-function blKeep(){var J=BL.job;if(!J)return;['ro','vehicle','vin','insurer','claim','adjuster'].forEach(function(k){var el=document.getElementById('bl_'+k);if(el)J[k]=el.value.trim();});var t=document.getElementById('bl_tax');if(t)J.tax_pct=parseFloat(t.value)||0;
+function blKeep(){var J=BL.job;if(!J)return;['ro','vehicle','owner','vin','insurer','claim','adjuster'].forEach(function(k){var el=document.getElementById('bl_'+k);if(el)J[k]=el.value.trim();});var t=document.getElementById('bl_tax');if(t)J.tax_pct=parseFloat(t.value)||0;
   document.querySelectorAll('[data-blr]').forEach(function(el){var l=blLine(el.getAttribute('data-blr'));if(l)l.reason=el.value;});}
 function blLine(code){return BL.job.lines.filter(function(l){return l.code===code;})[0];}
 function blUsed(){return BL.job.lines.filter(function(l){return l.on&&l.qty>0;});}
@@ -48,7 +48,7 @@ function blGo(n){blKeep();var J=BL.job;BL.msg='';
   if(n>=4&&(!J.id||BL.step<=3))return blSave(false,function(){BL.step=n;draw();window.scrollTo(0,0);});
   BL.step=n;draw();window.scrollTo(0,0);}
 function blSave(finish,then){if(BL.saving)return;blKeep();var J=BL.job;BL.saving=true;
-  post('/api/bill/job',{id:J.id||undefined,ro:J.ro,vehicle:J.vehicle,vin:J.vin,insurer:J.insurer,claim:J.claim,adjuster:J.adjuster,types:J.types,tax_pct:J.tax_pct,finish:!!finish,by:ls('cpname'),lines:blUsed().map(function(l){return {code:l.code,qty:l.qty,reason:l.reason,custom:l.custom?1:0};})}).then(function(j){BL.saving=false;
+  post('/api/bill/job',{id:J.id||undefined,ro:J.ro,vehicle:J.vehicle,owner:J.owner,vin:J.vin,insurer:J.insurer,claim:J.claim,adjuster:J.adjuster,types:J.types,tax_pct:J.tax_pct,finish:!!finish,by:ls('cpname'),lines:blUsed().map(function(l){return {code:l.code,qty:l.qty,reason:l.reason,custom:l.custom?1:0};})}).then(function(j){BL.saving=false;
     if(j.error)return blErr(j.error);var keep=BL.job.lines;BL.job=j.job;BL.photos=j.photos||[];BL.data.jobs=j.jobs;
     /* keep the unticked suggestions on screen */
     var by={};j.job.lines.forEach(function(l){l.on=true;by[l.code]=l;});BL.job.lines=keep.map(function(l){return by[l.code]||(l.on=false,l);});
@@ -59,7 +59,7 @@ function blEdit(){var J=BL.job,sent=J.status!=='Draft';
   return h;}
 function blNav(next,label){return '<div class="robar"><div>'+(blUsed().length?'<span class="lbl" style="color:#9FB2C8">Total</span><br><b>'+blMoney(blTot())+'</b>':'')+'</div><span class="sp"></span>'+(BL.step>1?'<button class="btn line" onclick="blGo('+(BL.step-1)+')">Back</button>':'')+'<button class="btn" '+(BL.saving?'disabled':'')+' onclick="blGo('+next+')">'+label+'</button></div>';}
 function blS1(){var J=BL.job,f=function(k,l,ph,sz,st){return '<div><span class="lbl">'+l+'</span><br><input id="bl_'+k+'" value="'+e(J[k])+'" placeholder="'+ph+'" size="'+sz+'" style="'+(st||'')+'"></div>';};
-  return '<div class="card"><span class="lbl">Step 1 of 5 &middot; The job</span><div class="row" style="margin-top:12px;align-items:flex-end">'+f('ro','RO #','24-1187',12,'font-weight:900;font-size:20px')+f('vehicle','Vehicle','2022 Toyota Camry',26)+f('vin','VIN','17 characters',22)+'</div><div class="row" style="margin-top:12px;align-items:flex-end">'+f('insurer','Insurance company','Who pays this claim',26)+f('claim','Claim #','',18)+f('adjuster','Adjuster name or email','',30)+'</div></div>'+blNav(2,'Next: repair types');}
+  return '<div class="card"><span class="lbl">Step 1 of 5 &middot; The job</span><div class="row" style="margin-top:12px;align-items:flex-end">'+f('ro','RO #','24-1187',12,'font-weight:900;font-size:20px')+f('vehicle','Year, make, model','2023 Mazda CX-5',22)+f('vin','VIN','17 characters',22)+f('owner','Customer name','Car owner',20)+'</div><div class="row" style="margin-top:12px;align-items:flex-end">'+f('insurer','Insurance company','Who pays this claim',26)+f('claim','Claim #','',18)+f('adjuster','Adjuster name or email','',30)+'</div></div>'+blNav(2,'Next: repair types');}
 function blType(i){blKeep();var n=BL.data.types[i].name,k=BL.job.types.indexOf(n);if(k<0)BL.job.types.push(n);else BL.job.types.splice(k,1);draw();}
 function blS2(){var J=BL.job;
   return '<div class="card"><span class="lbl">Step 2 of 5 &middot; What was repaired?</span><div class="mut" style="margin:4px 0 12px">Pick every repair on this job. Each one brings up the materials that usually are not on the estimate.</div><div class="clsgrid">'+BL.data.types.map(function(t,i){var on=J.types.indexOf(t.name)>=0;return '<label class="card" style="margin:0;cursor:pointer;display:flex;gap:12px;align-items:center;'+(on?'border:2px solid var(--blue);background:#EAF3FF':'')+'"><input type="checkbox" '+(on?'checked':'')+' onchange="blType('+i+')" style="width:22px;height:22px"><span><b style="font-size:17px">'+e(t.name)+'</b><br><span class="mut">'+t.items.length+' suggested item'+(t.items.length===1?'':'s')+'</span></span></label>';}).join('')+'</div><div class="mut" style="margin-top:12px">Repair not on the list? Skip this step and add the materials yourself in step 3.</div></div>'+blNav(3,'Next: materials');}
